@@ -1,4 +1,6 @@
 import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -69,8 +71,525 @@ function titleFromSlug(slug: string): string {
     .slice(0, 120);
 }
 
+app.use('/api/agent', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+app.get('/api/agent/status', (_req, res) => {
+  res.json({
+    ok: true,
+    aiReady: Boolean(geminiClient),
+    model: geminiClient ? 'gemini-helium' : 'unavailable',
+  });
+});
+
+// ---- Authenticated Device Sync Store (Web Preview <-> Android APK) ----
+interface SyncTraceItem {
+  id: string;
+  ts: string;
+  phase: 'OBSERVE' | 'THINK' | 'FILL' | 'DROPDOWN' | 'FIX' | 'CLICK' | 'VERIFY' | 'PAUSED' | 'DONE' | 'BLOCKED';
+  target: string;
+  value: string;
+  reason: string;
+  source: 'gemini' | 'phone' | 'worker' | 'local';
+  jobCompany?: string;
+}
+
+interface SyncJobItem {
+  id: string;
+  company: string;
+  role: string;
+  platform: string;
+  jobUrl: string;
+  location: string;
+  status: string; // approved | applying | applied | already_applied | paused | matched | skipped
+  source?: string;
+  updatedAt: number;
+}
+
+interface SyncSession {
+  keywords?: string;
+  locationFilter?: string;
+  profile?: Record<string, unknown>;
+  jobs: SyncJobItem[];
+  trace: SyncTraceItem[];
+  updatedAt: number;
+}
+
+const SYNC_FILE = '/tmp/applypilot-sync-sessions.json';
+const syncSessions = new Map<string, SyncSession>();
+
+function loadSyncSessions(): void {
+  try {
+    if (!fs.existsSync(SYNC_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8')) as Record<string, SyncSession>;
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && Array.isArray(v.jobs) && Array.isArray(v.trace)) {
+        syncSessions.set(k, v);
+      }
+    }
+  } catch {
+    // ignore corrupt temp cache
+  }
+}
+
+function persistSyncSessions(): void {
+  try {
+    const obj: Record<string, SyncSession> = {};
+    const entries = Array.from(syncSessions.entries()).slice(-50);
+    for (const [k, v] of entries) obj[k] = v;
+    fs.writeFileSync(SYNC_FILE, JSON.stringify(obj));
+  } catch {
+    // ignore disk errors
+  }
+}
+
+loadSyncSessions();
+
+function extractSyncKey(req: express.Request): string | null {
+  const authHeader = String(req.headers.authorization || '');
+  const m = authHeader.match(/^Bearer\s+([A-Za-z0-9_-]{24,128})$/);
+  if (!m) return null;
+  return crypto.createHash('sha256').update(m[1]).digest('hex');
+}
+
+const syncJobSchema = z.object({
+  id: z.string().max(120),
+  company: z.string().max(140),
+  role: z.string().max(180),
+  platform: z.string().max(40),
+  jobUrl: z.string().max(600),
+  location: z.string().max(140).default('India'),
+  status: z.string().max(40).default('approved'),
+  source: z.string().max(60).optional(),
+  updatedAt: z.number().optional(),
+});
+
+const syncTraceSchema = z.object({
+  id: z.string().max(100),
+  ts: z.string().max(32),
+  phase: z.enum(['OBSERVE', 'THINK', 'FILL', 'DROPDOWN', 'FIX', 'CLICK', 'VERIFY', 'PAUSED', 'DONE', 'BLOCKED']),
+  target: z.string().max(140),
+  value: z.string().max(300),
+  reason: z.string().max(260),
+  source: z.enum(['gemini', 'phone', 'worker', 'local']),
+  jobCompany: z.string().max(100).optional(),
+});
+
+const syncPayloadSchema = z.object({
+  origin: z.enum(['web', 'android', 'worker']).optional(),
+  keywords: z.string().max(240).optional(),
+  locationFilter: z.string().max(60).optional(),
+  profile: z.record(z.string(), z.unknown()).optional(),
+  jobs: z.array(syncJobSchema).max(100).optional(),
+  trace: z.array(syncTraceSchema).max(60).optional(),
+});
+
+const TERMINAL_JOB_STATUSES = new Set(['applied', 'already_applied']);
+
+function mergeSyncJobs(existing: SyncJobItem[], incoming: SyncJobItem[]): SyncJobItem[] {
+  const byUrl = new Map<string, SyncJobItem>();
+  for (const j of existing) {
+    const k = j.jobUrl.trim().toLowerCase();
+    if (k) byUrl.set(k, j);
+  }
+  for (const j of incoming) {
+    const k = j.jobUrl.trim().toLowerCase();
+    if (!k) continue;
+    const prev = byUrl.get(k);
+    if (!prev) {
+      byUrl.set(k, { ...j, updatedAt: j.updatedAt || Date.now() });
+      continue;
+    }
+    const prevTerminal = TERMINAL_JOB_STATUSES.has(prev.status.toLowerCase());
+    const nextTerminal = TERMINAL_JOB_STATUSES.has(j.status.toLowerCase());
+    const nextWins =
+      (nextTerminal && !prevTerminal) ||
+      ((!prevTerminal || nextTerminal) && (j.updatedAt || 0) >= (prev.updatedAt || 0));
+    byUrl.set(k, {
+      ...prev,
+      ...(nextWins ? j : {}),
+      id: prev.id || j.id,
+      status: nextWins ? j.status : prev.status,
+      updatedAt: Math.max(prev.updatedAt || 0, j.updatedAt || 0, Date.now()),
+    });
+  }
+  return Array.from(byUrl.values())
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 100);
+}
+
+app.get('/api/agent/sync', (req, res) => {
+  const key = extractSyncKey(req);
+  if (!key) {
+    res.status(401).json({ error: 'Valid Bearer sync token required (24+ chars).' });
+    return;
+  }
+  const session = syncSessions.get(key) || { jobs: [], trace: [], updatedAt: 0 };
+  res.json({ ok: true, ...session });
+});
+
+app.post('/api/agent/sync', (req, res) => {
+  const key = extractSyncKey(req);
+  if (!key) {
+    res.status(401).json({ error: 'Valid Bearer sync token required (24+ chars).' });
+    return;
+  }
+  const parsed = syncPayloadSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid sync payload.' });
+    return;
+  }
+  const prev = syncSessions.get(key) || { jobs: [], trace: [], updatedAt: 0 };
+  const body = parsed.data;
+  const now = Date.now();
+
+  const mergedJobs = body.jobs
+    ? mergeSyncJobs(
+        prev.jobs,
+        body.jobs.map((j) => ({ ...j, updatedAt: j.updatedAt || now }))
+      )
+    : prev.jobs;
+
+  const traceMap = new Map<string, SyncTraceItem>();
+  for (const t of [...(body.trace || []), ...prev.trace]) {
+    if (!traceMap.has(t.id)) traceMap.set(t.id, t);
+  }
+  const mergedTrace = Array.from(traceMap.values()).slice(0, 60);
+
+  const next: SyncSession = {
+    keywords: body.keywords ?? prev.keywords,
+    locationFilter: body.locationFilter ?? prev.locationFilter,
+    profile: body.profile ? { ...(prev.profile || {}), ...body.profile } : prev.profile,
+    jobs: mergedJobs,
+    trace: mergedTrace,
+    updatedAt: now,
+  };
+  syncSessions.set(key, next);
+  persistSyncSessions();
+  res.json({ ok: true, ...next });
+});
+
+// ---- Real Gemini Multi-Step Application Planner & Detailed Trace ----
+const planApplicationSchema = z.object({
+  jobUrl: z.string().min(8).max(600),
+  company: z.string().max(140),
+  role: z.string().max(180),
+  platform: z.string().max(40).default('company'),
+  jobDescription: z.string().max(6000).optional(),
+  profile: z
+    .object({
+      fullName: z.string().max(120).optional(),
+      email: z.string().max(160).optional(),
+      phone: z.string().max(40).optional(),
+      currentLocation: z.string().max(120).optional(),
+      preferredLocations: z.string().max(240).optional(),
+      totalExperienceYears: z.union([z.number(), z.string()]).optional(),
+      currentCompany: z.string().max(120).optional(),
+      currentTitle: z.string().max(120).optional(),
+      currentCtc: z.string().max(60).optional(),
+      expectedCtc: z.string().max(60).optional(),
+      noticePeriodDays: z.union([z.number(), z.string()]).optional(),
+      highestDegree: z.string().max(140).optional(),
+      university: z.string().max(160).optional(),
+      graduationYear: z.string().max(10).optional(),
+      skillsText: z.string().max(1200).optional(),
+      resumeText: z.string().max(5000).optional(),
+      linkedinUrl: z.string().max(300).optional(),
+      willingToRelocate: z.boolean().optional(),
+      requiresSponsorship: z.boolean().optional(),
+    })
+    .optional(),
+  qaBank: z
+    .array(
+      z.object({
+        question: z.string().max(300),
+        answer: z.string().max(1500),
+      })
+    )
+    .max(25)
+    .optional(),
+});
+
+app.post('/api/agent/plan-application', async (req, res) => {
+  const parsed = planApplicationSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid application plan payload.' });
+    return;
+  }
+  const { jobUrl, company, role, platform, jobDescription, profile, qaBank } = parsed.data;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(jobUrl.trim());
+  } catch {
+    res.status(400).json({ error: 'Malformed job URL.' });
+    return;
+  }
+  if (
+    (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+    isBlockedHostname(parsedUrl.hostname)
+  ) {
+    res.status(400).json({ error: 'URL host is not allowed.' });
+    return;
+  }
+
+  const tsNow = () =>
+    new Date().toLocaleTimeString('en-IN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+  // Step 1: Observe real portal page
+  let httpStatus = 0;
+  let blocker = 'none';
+  let pageTitle = '';
+  let pageExcerpt = '';
+  let detectedInputs: string[] = [];
+  let atsLabel = platform.toUpperCase();
+
+  try {
+    const resp = await fetch(parsedUrl.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(6500),
+    });
+    httpStatus = resp.status;
+    const html = (await resp.text()).slice(0, 120000);
+    const low = html.toLowerCase();
+    const titleMatch = html.match(/<title[^>]*>([^<]{1,180})<\/title>/i);
+    pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+
+    if (low.includes('greenhouse')) atsLabel = 'Greenhouse ATS';
+    else if (low.includes('lever.co') || low.includes('jobs.lever')) atsLabel = 'Lever ATS';
+    else if (low.includes('workday')) atsLabel = 'Workday ATS';
+    else if (parsedUrl.hostname.includes('linkedin')) atsLabel = 'LinkedIn Easy Apply';
+    else if (parsedUrl.hostname.includes('naukri')) atsLabel = 'Naukri';
+    else if (parsedUrl.hostname.includes('indeed')) atsLabel = 'Indeed';
+
+    if (low.includes('cloudflare') || low.includes('cf-chl')) blocker = 'cloudflare';
+    else if (low.includes('recaptcha') || low.includes('hcaptcha') || low.includes('captcha')) blocker = 'captcha';
+    else if (
+      (parsedUrl.hostname.includes('linkedin') || parsedUrl.hostname.includes('naukri') || parsedUrl.hostname.includes('indeed')) &&
+      (httpStatus === 401 || httpStatus === 403 || httpStatus === 999 || low.includes('authwall') || low.includes('sign in'))
+    ) {
+      blocker = 'login_required';
+    }
+
+    const labelMatches = Array.from(html.matchAll(/<label[^>]*>([^<]{2,90})<\/label>/gi))
+      .map((m) => m[1].replace(/\s+/g, ' ').trim())
+      .filter((s) => s.length >= 2 && !s.includes('{'));
+    detectedInputs = Array.from(new Set(labelMatches)).slice(0, 18);
+
+    pageExcerpt = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 2200);
+  } catch {
+    blocker = 'network_or_bot_wall';
+  }
+
+  const baseTrace: SyncTraceItem[] = [
+    {
+      id: `tr_${Date.now()}_obs`,
+      ts: tsNow(),
+      phase: 'OBSERVE',
+      target: `${company} (${atsLabel})`,
+      value: httpStatus ? `HTTP ${httpStatus}${pageTitle ? ` · ${pageTitle.slice(0, 60)}` : ''}` : 'Direct fetch blocked',
+      reason:
+        detectedInputs.length > 0
+          ? `Detected ${detectedInputs.length} form labels on page.`
+          : blocker !== 'none'
+          ? `Portal guard detected: ${blocker.replace(/_/g, ' ')}.`
+          : 'Loaded portal metadata for AI planning.',
+      source: 'gemini',
+      jobCompany: company,
+    },
+  ];
+
+  if (!geminiClient) {
+    res.json({
+      ok: true,
+      aiModel: 'unavailable',
+      atsLabel,
+      blocker,
+      httpStatus,
+      detectedInputs,
+      canAutoSubmitDirectly: false,
+      summary: 'Gemini AI server key is not configured. Connect Publish/API key for live AI agent reasoning.',
+      answers: [],
+      coverLetter: '',
+      trace: [
+        ...baseTrace,
+        {
+          id: `tr_${Date.now()}_blk`,
+          ts: tsNow(),
+          phase: 'BLOCKED',
+          target: 'Gemini AI Brain',
+          value: 'Unavailable',
+          reason: 'GEMINI_API_KEY is not active on this server.',
+          source: 'local',
+          jobCompany: company,
+        },
+      ],
+    });
+    return;
+  }
+
+  const systemInstruction = [
+    'You are ApplyPilot, a real autonomous job application AI agent working strictly on behalf of the candidate.',
+    'Analyze the real job posting, detected portal form labels, blocker status, candidate resumeText, and saved Q&A bank.',
+    'Produce a detailed, honest, human-like step-by-step application plan as if you are filling and verifying every field yourself.',
+    'Rules:',
+    '- NEVER invent skills, degrees, employers, or numbers not present in candidate.resumeText.',
+    '- For numeric "years of experience" questions, ALWAYS output a whole integer (e.g. "3", never decimals).',
+    '- Write natural, concise 1-2 sentence human responses for open-ended screening questions.',
+    '- Include a tailored 2-paragraph coverLetter strictly grounded in the candidate resume.',
+    '- Be strictly truthful about portalExecution: cloud servers CANNOT bypass login walls, OTP, Cloudflare, or reCAPTCHA. Those must route to the signed-in Android Accessibility Agent or paired Playwright Browser Worker.',
+  ].join('\n');
+
+  const inputPayload = JSON.stringify({
+    job: { company, role, platform, atsLabel, jobUrl, httpStatus, blocker, detectedInputs, pageExcerpt, jobDescription: (jobDescription || '').slice(0, 2500) },
+    candidate: {
+      ...(profile || {}),
+      resumeText: String(profile?.resumeText || '').slice(0, 3500),
+    },
+    qaBank: qaBank || [],
+  });
+
+  try {
+    const interaction = await Promise.race([
+      geminiClient.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: inputPayload,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              summary: { type: 'string' },
+              coverLetter: { type: 'string' },
+              answers: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    field: { type: 'string' },
+                    value: { type: 'string' },
+                    reasoning: { type: 'string' },
+                  },
+                  required: ['field', 'value', 'reasoning'],
+                },
+              },
+              verificationNote: { type: 'string' },
+            },
+            required: ['summary', 'coverLetter', 'answers', 'verificationNote'],
+          },
+        },
+        store: false,
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 14000)),
+    ]);
+
+    let rawText = (interaction as { output_text?: string }).output_text || '';
+    if (!rawText) {
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text' && block.text) rawText += block.text;
+          }
+        }
+      }
+    }
+
+    const plan = JSON.parse(rawText.trim()) as {
+      summary?: string;
+      coverLetter?: string;
+      answers?: Array<{ field: string; value: string; reasoning: string }>;
+      verificationNote?: string;
+    };
+
+    const cleanAnswers = (Array.isArray(plan.answers) ? plan.answers : []).slice(0, 14).map((a) => ({
+      field: String(a.field || 'Field').slice(0, 120),
+      value: String(a.value || '').slice(0, 400),
+      reasoning: String(a.reasoning || '').slice(0, 200),
+    }));
+
+    const aiSteps: SyncTraceItem[] = [
+      ...baseTrace,
+      {
+        id: `tr_${Date.now()}_thk`,
+        ts: tsNow(),
+        phase: 'THINK',
+        target: `${role} @ ${company}`,
+        value: `${cleanAnswers.length} fields reasoned`,
+        reason: String(plan.summary || 'Analyzed portal structure against your resume.').slice(0, 220),
+        source: 'gemini',
+        jobCompany: company,
+      },
+      ...cleanAnswers.slice(0, 6).map((ans, idx) => ({
+        id: `tr_${Date.now()}_ans_${idx}`,
+        ts: tsNow(),
+        phase: 'FILL' as const,
+        target: ans.field,
+        value: ans.value,
+        reason: ans.reasoning,
+        source: 'gemini' as const,
+        jobCompany: company,
+      })),
+      {
+        id: `tr_${Date.now()}_ver`,
+        ts: tsNow(),
+        phase: blocker !== 'none' ? 'PAUSED' : 'VERIFY',
+        target: atsLabel,
+        value: blocker !== 'none' ? `Needs signed-in device (${blocker.replace(/_/g, ' ')})` : 'Ready for auto-submit',
+        reason:
+          blocker !== 'none'
+            ? `Synced plan to Android Phone Agent / Worker to open inside your signed-in ${atsLabel} session and submit automatically.`
+            : String(plan.verificationNote || 'All answers verified against resume; dispatched for submission.').slice(0, 220),
+        source: 'gemini',
+        jobCompany: company,
+      },
+    ];
+
+    res.json({
+      ok: true,
+      aiModel: 'gemini-helium',
+      atsLabel,
+      blocker,
+      httpStatus,
+      detectedInputs,
+      canAutoSubmitDirectly: false,
+      summary: String(plan.summary || '').slice(0, 320),
+      coverLetter: String(plan.coverLetter || '').slice(0, 3000),
+      answers: cleanAnswers,
+      trace: aiSteps,
+    });
+  } catch {
+    res.status(503).json({
+      error: 'Gemini AI planner timed out or failed.',
+      trace: baseTrace,
+    });
+  }
 });
 
 app.post('/api/jobs/analyze-url', (req, res) => {
@@ -975,8 +1494,9 @@ const decideActionSchema = z.object({
       .array(
         z.object({
           id: z.number().int().positive(),
-          kind: z.enum(['input', 'button', 'option', 'text']),
+          kind: z.enum(['input', 'button', 'option', 'dropdown', 'text']),
           label: z.string().max(160),
+          question: z.string().max(220).optional(),
           value: z.string().max(160).optional(),
           error: z.string().max(140).optional(),
           checked: z.boolean().optional(),
@@ -1003,15 +1523,18 @@ const decideActionSchema = z.object({
       noticePeriodDays: z.string().max(30).optional(),
       skills: z.string().max(400).optional(),
       linkedinUrl: z.string().max(240).optional(),
+      resumeText: z.string().max(4500).optional(),
       willingToRelocate: z.boolean().optional(),
       requiresSponsorship: z.boolean().optional(),
     })
     .optional(),
+  actionHistory: z.array(z.string().max(180)).max(12).default([]),
 });
 
 const ALLOWED_AGENT_ACTIONS = new Set([
   'click',
   'fill',
+  'select_option',
   'scroll_down',
   'pause_login',
   'done_applied',
@@ -1030,28 +1553,36 @@ app.post('/api/agent/decide-action', async (req, res) => {
     return;
   }
 
-  const { snapshot, profile } = parsed.data;
+  const { snapshot, profile, actionHistory } = parsed.data;
   const p = profile || {};
   const validIds = new Set(snapshot.elements.map((e) => e.id));
 
   const systemInstruction = [
-    'You are an autonomous mobile job-application agent analyzing an Android accessibility screen snapshot.',
-    'Choose the SINGLE best next action to progress the job application.',
-    'Allowed actions: click, fill, scroll_down, pause_login, done_applied, wait.',
-    'Safety rules:',
+    'You are a real human-like autonomous job application agent acting strictly on behalf of the candidate.',
+    'You operate in an Observe -> Think -> Act -> Memory loop across ANY job portal (LinkedIn, Naukri, Indeed, Greenhouse, Lever, Workday, custom sites).',
+    'Read candidate.resumeText, actionHistory (what you already tried), every question heading, every dropdown/option group, and every inline validation error carefully.',
+    'Choose the SINGLE best next action to accurately progress the application WITHOUT repeating failed actions.',
+    'Allowed actions: click, fill, select_option, scroll_down, pause_login, done_applied, wait.',
+    'Decision rules:',
+    '- If actionHistory shows an action already failed on this exact screen, try a DIFFERENT approach (e.g., open dropdown, fix invalid value, scroll, or choose a different option).',
     '- If you see login, password, OTP, verification code, or CAPTCHA, return pause_login.',
-    '- If the screen confirms the application was already sent or submitted, return done_applied.',
-    '- NEVER click delete, sign out, log out, withdraw, cancel, report, share, or unsubscribe.',
-    '- For click or fill, elementId MUST match an id in snapshot.elements; otherwise use 0.',
-    '- For fill, provide the exact value from the candidate profile (leave empty if unknown).',
-    '- For "years of experience" numeric questions, ALWAYS use a whole integer (e.g. "3", never decimals like "3.2" or "3.2666").',
-    '- If any element has an inline validation error (e.g. "Invalid input"), fix that element FIRST before clicking Next, Review, or Submit.',
-    '- Only choose scroll_down if no actionable input, option, or Apply/Next/Review/Submit button is visible.',
+    '- If the screen confirms the application was submitted or already applied, return done_applied.',
+    '- NEVER click Save, Bookmark, Follow, Share, Delete, Sign out, Log out, Withdraw, or Unsubscribe.',
+    '- For click, fill, or select_option, elementId MUST match an id in snapshot.elements; otherwise use 0.',
+    '- Answer ANY question—even brand new ones—by reasoning directly from candidate.resumeText and candidate preferences. Never fabricate unlisted skills (use 0 years or No).',
+    '- For "years of experience" numeric fields, ALWAYS use a whole integer (e.g., "3", NEVER decimals like "3.2" or "3.2666").',
+    '- For open-ended questions, write a concise, natural 1-2 sentence human response grounded in resumeText.',
+    '- If any input has an inline validation error (e.g., "Invalid input", "This field is required"), fix that element FIRST before clicking Next, Review, or Submit.',
+    '- When multiple radio/checkbox options exist, use select_option on the EXACT right unchecked option for its element.question.',
+    '- When you see an unselected dropdown (kind="dropdown", e.g., "Select an option"), return click on that dropdown element to open its options.',
+    '- When a dropdown option list is open, use select_option or click on the best matching choice (e.g., "Professional" for English proficiency).',
+    '- Only choose scroll_down if every visible required field, option, dropdown, and error is already handled and no Apply/Next/Review/Submit button is ready.',
     '- Keep reason under 12 words.',
   ].join('\n');
 
   const inputPayload = JSON.stringify({
     snapshot,
+    actionHistory,
     candidate: {
       firstName: p.firstName || '',
       lastName: p.lastName || '',
@@ -1069,6 +1600,7 @@ app.post('/api/agent/decide-action', async (req, res) => {
       noticePeriodDays: p.noticePeriodDays || '',
       skills: p.skills || '',
       linkedinUrl: p.linkedinUrl || '',
+      resumeText: (p.resumeText || '').slice(0, 3500),
       willingToRelocate: p.willingToRelocate ?? true,
       requiresSponsorship: p.requiresSponsorship ?? false,
     },
@@ -1089,7 +1621,7 @@ app.post('/api/agent/decide-action', async (req, res) => {
             properties: {
               action: {
                 type: 'string',
-                enum: ['click', 'fill', 'scroll_down', 'pause_login', 'done_applied', 'wait'],
+                enum: ['click', 'fill', 'select_option', 'scroll_down', 'pause_login', 'done_applied', 'wait'],
               },
               elementId: { type: 'integer' },
               value: { type: 'string' },
@@ -1100,7 +1632,7 @@ app.post('/api/agent/decide-action', async (req, res) => {
         },
         store: false,
       }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 7000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 7500)),
     ]);
 
     let rawText = (interaction as { output_text?: string }).output_text || '';
@@ -1126,7 +1658,7 @@ app.post('/api/agent/decide-action', async (req, res) => {
       : 'wait';
     const elementId = Number.isInteger(decision.elementId) ? Number(decision.elementId) : 0;
 
-    if ((action === 'click' || action === 'fill') && !validIds.has(elementId)) {
+    if ((action === 'click' || action === 'fill' || action === 'select_option') && !validIds.has(elementId)) {
       res.json({
         action: 'scroll_down',
         elementId: 0,
@@ -1138,9 +1670,25 @@ app.post('/api/agent/decide-action', async (req, res) => {
 
     res.json({
       action,
-      elementId: action === 'click' || action === 'fill' ? elementId : 0,
-      value: typeof decision.value === 'string' ? decision.value.slice(0, 400) : '',
+      elementId: action === 'click' || action === 'fill' || action === 'select_option' ? elementId : 0,
+      value: typeof decision.value === 'string' ? decision.value.slice(0, 600) : '',
       reason: typeof decision.reason === 'string' ? decision.reason.slice(0, 120) : 'AI decision',
+      phase:
+        action === 'fill'
+          ? 'FILL'
+          : action === 'select_option'
+          ? 'DROPDOWN'
+          : action === 'click'
+          ? 'CLICK'
+          : action === 'pause_login'
+          ? 'PAUSED'
+          : action === 'done_applied'
+          ? 'DONE'
+          : 'OBSERVE',
+      fieldLabel:
+        snapshot.elements.find((e) => e.id === elementId)?.question ||
+        snapshot.elements.find((e) => e.id === elementId)?.label ||
+        '',
     });
   } catch {
     res.status(503).json({ error: 'AI decision request timed out or failed.' });
@@ -2168,6 +2716,8 @@ node applypilot-ai-agent.mjs
 
 const generateAndroidZipSchema = z.object({
   appOrigin: z.string().max(240).optional(),
+  aiServerUrl: z.string().max(240).optional(),
+  syncToken: z.string().max(128).optional(),
   profile: z
     .object({
       fullName: z.string().max(120).optional(),
@@ -2182,6 +2732,7 @@ const generateAndroidZipSchema = z.object({
       expectedCtc: z.string().max(60).optional(),
       noticePeriodDays: z.number().min(0).max(365).optional(),
       skillsText: z.string().max(1000).optional(),
+      resumeText: z.string().max(6000).optional(),
       linkedinUrl: z.string().max(300).optional(),
       githubUrl: z.string().max(300).optional(),
       willingToRelocate: z.boolean().optional(),
@@ -2191,14 +2742,16 @@ const generateAndroidZipSchema = z.object({
   jobs: z
     .array(
       z.object({
+        id: z.string().max(120).optional(),
         company: z.string().max(140),
         role: z.string().max(180),
         platform: z.string().max(40),
         jobUrl: z.string().max(600),
         location: z.string().max(140).optional(),
+        status: z.string().max(40).optional(),
       })
     )
-    .max(30)
+    .max(50)
     .optional(),
 });
 

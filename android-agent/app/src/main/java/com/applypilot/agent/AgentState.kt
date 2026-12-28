@@ -60,9 +60,22 @@ data class CandidateRules(
     val linkedinUrl: String = "",
     val githubUrl: String = "",
     val aiServerUrl: String = "",
+    val syncToken: String = "",
+    val aiFirstMode: Boolean = true,
     val resumeText: String = DEFAULT_RESUME_TEXT,
     val willingToRelocate: Boolean = true,
     val requiresSponsorship: Boolean = false
+)
+
+data class AgentTraceStep(
+    val id: String,
+    val ts: String,
+    val phase: String, // OBSERVE | THINK | FILL | DROPDOWN | FIX | CLICK | VERIFY | PAUSED | DONE | BLOCKED
+    val target: String,
+    val value: String,
+    val reason: String,
+    val source: String, // gemini | phone | worker | local
+    val jobCompany: String = ""
 )
 
 private const val DEFAULT_RESUME_TEXT = """MOHAMED ASHIQ A
@@ -114,13 +127,22 @@ object AgentState {
     val scrollCountThisJob = mutableStateOf(0)
     val resumeManualClickedThisJob = mutableStateOf(false)
     val awaitingCountryPickThisJob = mutableStateOf(false)
+    var pendingDropdownQuestion: String = ""
+    var pendingDropdownSince: Long = 0L
+    val pausedForUserInput = mutableStateOf(false)
+    val aiServerLive = mutableStateOf(false)
+    val aiServerStatusMsg = mutableStateOf("AI Brain Offline — connect Published URL in Resume")
+    val syncStatusMsg = mutableStateOf("Not synced yet")
+    val lastSyncedAt = mutableStateOf("")
     val liveStatusText = mutableStateOf("Idle")
     val lastSearchSummary = mutableStateOf("")
     var lastScreenHash: String = ""
     var unchangedScrolls: Int = 0
     var loadingWaits: Int = 0
     val attemptedKeysThisJob = mutableSetOf<String>()
+    val aiActionHistory = mutableListOf<String>()
     val jobs = mutableStateListOf<JobItem>()
+    val trace = mutableStateListOf<AgentTraceStep>()
     val logs = mutableStateListOf<String>()
 
     fun init(context: Context) {
@@ -159,6 +181,8 @@ object AgentState {
                 linkedinUrl = o.optString("linkedinUrl", d.linkedinUrl),
                 githubUrl = o.optString("githubUrl", d.githubUrl),
                 aiServerUrl = o.optString("aiServerUrl", d.aiServerUrl),
+                syncToken = o.optString("syncToken", d.syncToken),
+                aiFirstMode = o.optBoolean("aiFirstMode", d.aiFirstMode),
                 resumeText = o.optString("resumeText", d.resumeText),
                 willingToRelocate = o.optBoolean("willingToRelocate", d.willingToRelocate),
                 requiresSponsorship = o.optBoolean("requiresSponsorship", d.requiresSponsorship)
@@ -192,6 +216,8 @@ object AgentState {
             put("linkedinUrl", cleaned.linkedinUrl)
             put("githubUrl", cleaned.githubUrl)
             put("aiServerUrl", cleaned.aiServerUrl)
+            put("syncToken", cleaned.syncToken)
+            put("aiFirstMode", cleaned.aiFirstMode)
             put("resumeText", cleaned.resumeText)
             put("willingToRelocate", cleaned.willingToRelocate)
             put("requiresSponsorship", cleaned.requiresSponsorship)
@@ -321,10 +347,14 @@ object AgentState {
         scrollCountThisJob.value = 0
         resumeManualClickedThisJob.value = false
         awaitingCountryPickThisJob.value = false
+        pendingDropdownQuestion = ""
+        pendingDropdownSince = 0L
+        pausedForUserInput.value = false
         lastScreenHash = ""
         unchangedScrolls = 0
         loadingWaits = 0
         attemptedKeysThisJob.clear()
+        aiActionHistory.clear()
         val remaining = jobs.count { it.status.value == JobStatus.APPROVED && it.id != job.id }
         liveStatusText.value = if (queueMode.value && remaining > 0) {
             "Opening ${job.company} (+$remaining queued)..."
@@ -349,102 +379,208 @@ object AgentState {
         if (!reason.isNullOrBlank()) log(reason)
     }
 
+    fun recordAgentStep(step: String) {
+        aiActionHistory.add(step.take(150))
+        if (aiActionHistory.size > 10) aiActionHistory.removeAt(0)
+    }
+
+    fun addTrace(
+        phase: String,
+        target: String,
+        value: String,
+        reason: String,
+        source: String = "phone",
+        jobCompany: String = activeJob()?.company.orEmpty()
+    ) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val step = AgentTraceStep(
+            id = "tr_${System.currentTimeMillis()}_${(Math.random() * 9999).toInt()}",
+            ts = time,
+            phase = phase.uppercase(Locale.getDefault()).take(12),
+            target = target.take(120),
+            value = value.take(220),
+            reason = reason.take(220),
+            source = source.lowercase(Locale.getDefault()),
+            jobCompany = jobCompany.take(80)
+        )
+        trace.add(0, step)
+        if (trace.size > 60) trace.removeAt(trace.lastIndex)
+    }
+
+    fun toSyncJobsJson(): JSONArray {
+        val arr = JSONArray()
+        jobs.take(80).forEach { j ->
+            val st = when (j.status.value) {
+                JobStatus.APPLIED -> "applied"
+                JobStatus.ALREADY_APPLIED -> "already_applied"
+                JobStatus.APPLYING -> "applying"
+                JobStatus.PAUSED -> "paused"
+                JobStatus.SKIPPED -> "skipped"
+                JobStatus.MATCHED -> "matched"
+                JobStatus.APPROVED -> "approved"
+            }
+            arr.put(JSONObject().apply {
+                put("id", j.id)
+                put("company", j.company)
+                put("role", j.role)
+                put("platform", j.platform)
+                put("jobUrl", j.jobUrl)
+                put("location", j.location)
+                put("source", j.source)
+                put("status", st)
+                put("updatedAt", System.currentTimeMillis())
+            })
+        }
+        return arr
+    }
+
+    fun toSyncTraceJson(): JSONArray {
+        val arr = JSONArray()
+        trace.take(35).forEach { t ->
+            arr.put(JSONObject().apply {
+                put("id", t.id)
+                put("ts", t.ts)
+                put("phase", t.phase)
+                put("target", t.target)
+                put("value", t.value)
+                put("reason", t.reason)
+                put("source", t.source)
+                put("jobCompany", t.jobCompany)
+            })
+        }
+        return arr
+    }
+
+    fun applyRemoteSync(
+        remoteProfile: JSONObject?,
+        remoteKeywords: String,
+        remoteLocation: String,
+        remoteJobs: JSONArray,
+        remoteTrace: JSONArray
+    ): Pair<Int, Int> {
+        // Merge remote profile without wiping local aiServerUrl / syncToken
+        var cur = rules.value
+        if (remoteProfile != null) {
+            val full = remoteProfile.optString("fullName", cur.fullName).ifBlank { cur.fullName }
+            val parts = full.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+            val fName = parts.firstOrNull() ?: cur.firstName
+            val lName = if (parts.size > 1) parts.drop(1).joinToString(" ") else cur.lastName
+            val updated = cur.copy(
+                keywords = remoteKeywords.ifBlank { cur.keywords },
+                locationFilter = remoteLocation.ifBlank { cur.locationFilter },
+                firstName = fName,
+                lastName = lName,
+                fullName = full,
+                email = remoteProfile.optString("email", cur.email).ifBlank { cur.email },
+                phone = remoteProfile.optString("phone", cur.phone).ifBlank { cur.phone },
+                currentLocation = remoteProfile.optString("currentLocation", cur.currentLocation).ifBlank { cur.currentLocation },
+                preferredLocations = remoteProfile.optString("preferredLocations", cur.preferredLocations).ifBlank { cur.preferredLocations },
+                experienceYears = remoteProfile.optString("totalExperienceYears", cur.experienceYears).ifBlank { cur.experienceYears },
+                currentCompany = remoteProfile.optString("currentCompany", cur.currentCompany).ifBlank { cur.currentCompany },
+                currentTitle = remoteProfile.optString("currentTitle", cur.currentTitle).ifBlank { cur.currentTitle },
+                currentCtc = remoteProfile.optString("currentCtc", cur.currentCtc),
+                expectedCtc = remoteProfile.optString("expectedCtc", cur.expectedCtc),
+                noticePeriodDays = remoteProfile.optString("noticePeriodDays", cur.noticePeriodDays).ifBlank { cur.noticePeriodDays },
+                skills = remoteProfile.optString("skillsText", cur.skills).ifBlank { cur.skills },
+                resumeText = remoteProfile.optString("resumeText", cur.resumeText).ifBlank { cur.resumeText },
+                linkedinUrl = remoteProfile.optString("linkedinUrl", cur.linkedinUrl),
+                githubUrl = remoteProfile.optString("githubUrl", cur.githubUrl),
+                willingToRelocate = remoteProfile.optBoolean("willingToRelocate", cur.willingToRelocate),
+                requiresSponsorship = remoteProfile.optBoolean("requiresSponsorship", cur.requiresSponsorship)
+            )
+            saveRules(updated)
+            cur = updated
+        }
+
+        // Merge jobs by URL
+        val existingByUrl = jobs.associateBy { it.jobUrl.trim().lowercase(Locale.getDefault()) }.toMutableMap()
+        var mergedJobsCount = 0
+        for (i in 0 until remoteJobs.length()) {
+            val o = remoteJobs.optJSONObject(i) ?: continue
+            val url = o.optString("jobUrl", "").trim()
+            if (url.isBlank()) continue
+            val key = url.lowercase(Locale.getDefault())
+            val stRaw = o.optString("status", "approved").lowercase(Locale.getDefault())
+            val mappedStatus = when (stRaw) {
+                "applied", "submitted", "screening", "assessment", "interview", "offer" -> JobStatus.APPLIED
+                "already_applied" -> JobStatus.ALREADY_APPLIED
+                "paused", "changes_requested" -> JobStatus.PAUSED
+                "applying" -> JobStatus.APPLYING
+                "skipped", "rejected", "withdrawn" -> JobStatus.SKIPPED
+                "matched", "pending_approval", "draft" -> JobStatus.MATCHED
+                else -> JobStatus.APPROVED
+            }
+            val existing = existingByUrl[key]
+            if (existing == null) {
+                val item = JobItem(
+                    id = o.optString("id", "sync_$i"),
+                    company = o.optString("company", "Company"),
+                    role = o.optString("role", "Developer"),
+                    platform = o.optString("platform", "company"),
+                    jobUrl = url,
+                    location = o.optString("location", "India"),
+                    source = o.optString("source", "Web Sync"),
+                    status = mutableStateOf(mappedStatus)
+                )
+                jobs.add(item)
+                existingByUrl[key] = item
+                mergedJobsCount++
+            } else {
+                // Keep applied terminal state winning over stale approved
+                if (existing.status.value != JobStatus.APPLIED && mappedStatus == JobStatus.APPLIED) {
+                    setJobStatus(existing, JobStatus.APPLIED)
+                }
+                mergedJobsCount++
+            }
+        }
+        appliedCount.value = jobs.count { it.status.value == JobStatus.APPLIED || it.status.value == JobStatus.ALREADY_APPLIED }
+        persistJobs()
+
+        // Merge trace steps by ID
+        val existingTraceIds = trace.map { it.id }.toMutableSet()
+        val incoming = mutableListOf<AgentTraceStep>()
+        for (i in 0 until remoteTrace.length()) {
+            val t = remoteTrace.optJSONObject(i) ?: continue
+            val tid = t.optString("id", "")
+            if (tid.isBlank() || existingTraceIds.contains(tid)) continue
+            existingTraceIds.add(tid)
+            incoming.add(
+                AgentTraceStep(
+                    id = tid,
+                    ts = t.optString("ts", ""),
+                    phase = t.optString("phase", "OBSERVE"),
+                    target = t.optString("target", ""),
+                    value = t.optString("value", ""),
+                    reason = t.optString("reason", ""),
+                    source = t.optString("source", "gemini"),
+                    jobCompany = t.optString("jobCompany", "")
+                )
+            )
+        }
+        if (incoming.isNotEmpty()) {
+            trace.addAll(0, incoming)
+            while (trace.size > 60) trace.removeAt(trace.lastIndex)
+        }
+
+        val nowStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        lastSyncedAt.value = nowStr
+        syncStatusMsg.value = "Synced at $nowStr"
+        return Pair(mergedJobsCount, incoming.size)
+    }
+
     fun log(msg: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         logs.add(0, "$time — $msg")
         if (logs.size > 50) logs.removeAt(logs.lastIndex)
     }
 
-    fun wholeNumberYears(raw: String): String {
-        val cleaned = raw.trim()
-        val num = Regex("""\d+(\.\d+)?""").find(cleaned)?.value?.toDoubleOrNull()
-        return if (num != null) {
-            kotlin.math.floor(num).toInt().coerceIn(0, 40).toString()
-        } else {
-            "3"
-        }
-    }
+    fun wholeNumberYears(raw: String): String = QuestionBrain.wholeNumberYears(raw)
 
-    fun answerForHint(hintRaw: String): String {
-        val h = hintRaw.lowercase(Locale.getDefault())
-        val r = rules.value
-        val intYears = wholeNumberYears(r.experienceYears)
-        val digitsOnlyPhone = r.phone.replace(Regex("[^0-9]"), "").let {
-            if (it.length > 10 && it.startsWith("91")) it.substring(2) else it
-        }
-        val skillsHay = "${r.skills} ${r.resumeText}".lowercase(Locale.getDefault())
-
-        return when {
-            h.contains("preferred first") || h.contains("preferred name") || h.contains("first name") || h.contains("first_name") || h.contains("given name") -> r.firstName
-            h.contains("last name") || h.contains("last_name") || h.contains("surname") || h.contains("family name") -> r.lastName
-            h.contains("country code") || h.contains("dial code") || h.contains("calling code") || h.contains("phone_code") -> "+91"
-            h.contains("country") -> r.country.ifBlank { "India" }
-            h.contains("email") -> r.email
-            h.contains("phone") || h.contains("mobile") || h.contains("contact number") || h.contains("whatsapp") || h.contains("telephone") -> digitsOnlyPhone.ifBlank { r.phone }
-            h.contains("cover letter") -> ""
-            h.contains("resume") || h.contains("curriculum vitae") || h.contains("resume_text") -> r.resumeText
-            h.contains("full name") || (h.contains("name") && !h.contains("company") && !h.contains("employer") && !h.contains("college") && !h.contains("university") && !h.contains("file")) -> r.fullName
-            h.contains("how many") && (h.contains("year") || h.contains("experience") || h.contains("exp")) -> {
-                val coreTech = listOf(
-                    "react", "next", "frontend", "front end", "front-end", "ui",
-                    "javascript", "typescript", "html", "css", "tailwind", "node",
-                    "rest", "api", "mongodb", "git", "material ui", "ag grid",
-                    "formik", "hook", "web", "software", "wcag", "accessibility",
-                    "fintech", "banking", "state management", "responsive", "redux"
-                )
-                val knownSkillMentioned = coreTech.any { h.contains(it) } ||
-                    r.skills.split(",").map { it.trim().lowercase(Locale.getDefault()) }.any { it.length >= 2 && h.contains(it) }
-                if (knownSkillMentioned || h.contains("work experience") && !h.contains("with ")) {
-                    intYears
-                } else {
-                    // Check if a skill name after "with " appears in the candidate's resume text.
-                    val topic = Regex("""(?:with|in|of)\s+([a-z0-9.#+/\- ]{2,28})""").find(h)?.groupValues?.get(1)?.trim().orEmpty()
-                    val firstWord = topic.split(" ").firstOrNull().orEmpty().trim('?', '.', ',')
-                    if (firstWord.length >= 2 && skillsHay.contains(firstWord)) intYears else "0"
-                }
-            }
-            h.contains("total exp") || h.contains("years of exp") || h.contains("years of work") || h.contains("overall exp") || h.contains("relevant exp") || h.contains("experience") -> intYears
-            h.contains("notice") || h.contains("how soon") || h.contains("join in") || h.contains("availability to join") ->
-                if (r.noticePeriodDays == "0") "0" else Regex("""\d+""").find(r.noticePeriodDays)?.value ?: r.noticePeriodDays
-            h.contains("current ctc") || h.contains("current salary") || h.contains("current compensation") || h.contains("present ctc") -> r.currentCtc
-            h.contains("expected ctc") || h.contains("expected salary") || h.contains("expected compensation") || h.contains("salary expectation") -> r.expectedCtc
-            h.contains("current company") || h.contains("current employer") || h.contains("present company") || h.contains("organization") -> r.currentCompany
-            h.contains("designation") || h.contains("current title") || h.contains("current role") -> r.currentTitle
-            h.contains("preferred location") || h.contains("preferred city") -> r.preferredLocations
-            h.contains("current location") || h.contains("current city") || h.contains("location") || h.contains("city") -> r.currentLocation
-            h.contains("linkedin") -> r.linkedinUrl
-            h.contains("github") || h.contains("portfolio") || h.contains("website") -> r.githubUrl
-            h.contains("skill") || h.contains("tech stack") -> r.skills
-            h.contains("degree") || h.contains("qualification") -> "MCA"
-            h.contains("sponsor") || h.contains("visa") || h.contains("work permit") -> if (r.requiresSponsorship) "Yes" else "No"
-            h.contains("authorized") || h.contains("legally") || h.contains("eligible to work") -> "Yes"
-            h.contains("relocat") || h.contains("chennai") || h.contains("bengaluru") || h.contains("bangalore") ||
-                h.contains("kochi") || h.contains("trivandrum") || h.contains("thiruvananthapuram") ||
-                h.contains("coimbatore") || h.contains("kerala") || h.contains("tamil nadu") ||
-                h.contains("hybrid") || h.contains("onsite") || h.contains("work from office") ||
-                h.contains("wfo") || h.contains("comfortable") || h.contains("willing") ->
-                if (r.willingToRelocate) "Yes" else "No"
-            else -> ""
-        }
+    fun answerForHint(hintRaw: String, currentValue: String = "", errorMessage: String = ""): String {
+        return QuestionBrain.answerInput(hintRaw, currentValue, errorMessage, rules.value)
     }
 
     fun yesNoPreferenceForQuestion(questionRaw: String): String? {
-        val q = questionRaw.lowercase(Locale.getDefault())
-        val r = rules.value
-        return when {
-            q.contains("phd") || q.contains("doctorate") -> "No"
-            q.contains("bachelor") || q.contains("master") || q.contains("bca") || q.contains("mca") ||
-                q.contains("completed the following level of education") || q.contains("degree") -> "Yes"
-            q.contains("sponsor") || q.contains("visa") || q.contains("work permit") ->
-                if (r.requiresSponsorship) "Yes" else "No"
-            q.contains("authorized") || q.contains("legally") || q.contains("eligible to work") -> "Yes"
-            q.contains("relocat") || q.contains("commute") || q.contains("comfortable") ||
-                q.contains("willing") || q.contains("hybrid") || q.contains("onsite") ||
-                q.contains("remote") || q.contains("office") || q.contains("chennai") ||
-                q.contains("bengaluru") || q.contains("bangalore") || q.contains("kochi") ||
-                q.contains("trivandrum") || q.contains("immediate") || q.contains("agree") ->
-                if (r.willingToRelocate) "Yes" else "No"
-            else -> null
-        }
+        return QuestionBrain.chooseOption(questionRaw, listOf("Yes", "No"), rules.value)
     }
 }

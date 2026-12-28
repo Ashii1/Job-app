@@ -27,8 +27,10 @@ class ApplyAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val aiExecutor = Executors.newSingleThreadExecutor()
+    private val syncExecutor = Executors.newSingleThreadExecutor()
     private var aiInFlight = false
     private var lastTickAt = 0L
+    private var lastSyncPushAt = 0L
 
     private var overlayView: LinearLayout? = null
     private var overlayText: TextView? = null
@@ -59,6 +61,7 @@ class ApplyAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(tickRunnable)
         aiExecutor.shutdownNow()
+        syncExecutor.shutdownNow()
         hideOverlay()
         AgentState.isServiceConnected.value = false
         AgentState.isRunning.value = false
@@ -98,6 +101,10 @@ class ApplyAccessibilityService : AccessibilityService() {
 
     private fun runAgentCycle() {
         if (!AgentState.isRunning.value || aiInFlight) return
+        if (AgentState.pausedForUserInput.value) {
+            showOverlay(AgentState.liveStatusText.value)
+            return
+        }
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg == applicationContext.packageName) {
@@ -108,6 +115,20 @@ class ApplyAccessibilityService : AccessibilityService() {
 
         lastTickAt = System.currentTimeMillis()
         val job = AgentState.activeJob()
+
+        // 0-A. If we just tapped a "Select an option" dropdown, inspect popup / active windows FIRST
+        // and pick the exact right human answer (e.g., "Professional" for English proficiency!).
+        if (AgentState.pendingDropdownQuestion.isNotBlank()) {
+            if (tryPickFromOpenDropdown(root, job)) {
+                return
+            }
+            if (System.currentTimeMillis() - AgentState.pendingDropdownSince > 5500L) {
+                val stalledQ = AgentState.pendingDropdownQuestion
+                AgentState.pendingDropdownQuestion = ""
+                pauseForUserOnForm("Pick answer: ${stalledQ.take(20)}")
+                return
+            }
+        }
         val snapshot = PageAnalyzer.analyze(root, pkg)
         showOverlay(AgentState.liveStatusText.value)
 
@@ -140,6 +161,8 @@ class ApplyAccessibilityService : AccessibilityService() {
             AgentState.isRunning.value = false
             updateStatus("Paused: Complete Login/OTP")
             AgentState.log("[${snapshot.portalLabel()}] SENSITIVE_AUTH detected — paused for you to sign in or pass OTP/CAPTCHA.")
+            AgentState.addTrace("PAUSED", snapshot.portalLabel(), "Login / OTP / CAPTCHA", "Paused safely for manual verification.", "phone")
+            pushSyncAsync(force = true)
             return
         }
 
@@ -149,6 +172,8 @@ class ApplyAccessibilityService : AccessibilityService() {
                 AgentState.setJobStatus(job, JobStatus.APPLIED)
             }
             AgentState.log("[${snapshot.portalLabel()}] Confirmation detected — marked ${job?.company ?: "job"} as Applied!")
+            AgentState.addTrace("DONE", job?.company ?: snapshot.portalLabel(), "Applied", "Confirmation screen detected automatically.", "phone")
+            pushSyncAsync(force = true)
             advanceOrStop("Applied to ${job?.company ?: "job"}!", 2000L, job?.id)
             return
         }
@@ -159,6 +184,8 @@ class ApplyAccessibilityService : AccessibilityService() {
                 AgentState.setJobStatus(job, JobStatus.ALREADY_APPLIED)
             }
             AgentState.log("[${snapshot.portalLabel()}] Already applied to ${job?.company ?: "job"} — skipped.")
+            AgentState.addTrace("DONE", job?.company ?: snapshot.portalLabel(), "Already Applied", "Skipped duplicate application.", "phone")
+            pushSyncAsync(force = true)
             advanceOrStop("Already applied — next...", 1600L, job?.id)
             return
         }
@@ -192,6 +219,44 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
+        // 5.2. AI-FIRST AGENT LOOP: When AI Backend URL is configured, let Gemini read the ENTIRE screen
+        // (questions + dropdowns + option groups + inline errors + actionHistory + full resume) and act like a human FIRST!
+        val serverUrl = AgentState.rules.value.aiServerUrl.trim()
+        val hasInteractiveScreen = snapshot.pageType == PageType.APPLICATION_FORM ||
+            snapshot.pageType == PageType.JOB_DETAIL ||
+            snapshot.inputs.isNotEmpty() ||
+            snapshot.dropdowns.isNotEmpty() ||
+            snapshot.options.isNotEmpty() ||
+            snapshot.errorMessages.isNotEmpty()
+        if (AgentState.rules.value.aiFirstMode && serverUrl.isNotBlank() && !aiInFlight && hasInteractiveScreen) {
+            val aiFirstKey = "ai-first:${snapshot.screenHash}:${AgentState.aiActionHistory.size}"
+            if (!AgentState.attemptedKeysThisJob.contains(aiFirstKey)) {
+                AgentState.attemptedKeysThisJob.add(aiFirstKey)
+                val snapshotJson = snapshot.toSafeJson()
+                val currentRules = AgentState.rules.value
+                val historyCopy = AgentState.aiActionHistory.toList()
+                aiInFlight = true
+                updateStatus("AI thinking...")
+                AgentState.log("[Gemini AI] Reading ${snapshot.portalLabel()} ${snapshot.pageType} (${snapshot.inputs.size} in, ${snapshot.dropdowns.size} dd, ${snapshot.options.size} opt, ${snapshot.errorMessages.size} err)...")
+                aiExecutor.execute {
+                    val decision = AiDecisionClient.requestDecision(serverUrl, snapshotJson, currentRules, historyCopy)
+                    mainHandler.post {
+                        aiInFlight = false
+                        if (!AgentState.isRunning.value) return@post
+                        if (decision != null && decision.action != "wait") {
+                            AgentState.aiServerLive.value = true
+                            applyAiDecision(decision, snapshot, root)
+                        } else {
+                            AgentState.aiServerLive.value = false
+                            AgentState.log("[Local Fallback] AI server unavailable — using on-device analyzer.")
+                            runAgentCycle()
+                        }
+                    }
+                }
+                return
+            }
+        }
+
         // 5.5. PRIORITY: Repair any field showing a validation error (e.g. LinkedIn "Invalid input" on decimal 3.2666!).
         for (input in snapshot.inputs) {
             if (input.errorMessage.isNotBlank()) {
@@ -203,7 +268,8 @@ class ApplyAccessibilityService : AccessibilityService() {
                         AgentState.actionCountThisJob.value += 1
                         val shortName = input.label.take(20).ifBlank { "field" }
                         updateStatus("Fixing $shortName -> $repaired")
-                        AgentState.log("[${snapshot.portalLabel()}] Error '${input.errorMessage}' on '$shortName' (was '${input.currentValue}') -> updating to '$repaired'.")
+                        AgentState.log("[Local] Error '${input.errorMessage}' on '$shortName' (was '${input.currentValue}') -> '$repaired'.")
+                        AgentState.recordAgentStep("Fixed error on '$shortName' -> '$repaired'")
                         fillElement(input, repaired)
                         if (input.label.lowercase(Locale.getDefault()).contains("country") &&
                             !input.label.lowercase(Locale.getDefault()).contains("code")
@@ -216,10 +282,11 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 6. Smart fill empty, placeholder, decimal-year, OR mis-filled INPUT fields using spatial labels.
+        // 6. Smart fill empty, placeholder, decimal-year, OR mis-filled INPUT fields using QuestionBrain.
         for (input in snapshot.inputs) {
-            val labelLow = input.label.lowercase(Locale.getDefault())
-            val ans = AgentState.answerForHint(input.label)
+            val qLabel = input.questionContext.ifBlank { input.label }
+            val labelLow = qLabel.lowercase(Locale.getDefault())
+            val ans = AgentState.answerForHint(qLabel, input.currentValue, input.errorMessage)
             if (ans.isBlank()) continue
             val attemptKey = "fill:${snapshot.screenHash}:${input.id}:${labelLow.take(24)}"
             if (AgentState.attemptedKeysThisJob.contains(attemptKey)) continue
@@ -229,9 +296,9 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (isEmptyOrPlaceholder || needsRepair) {
                 AgentState.attemptedKeysThisJob.add(attemptKey)
                 AgentState.actionCountThisJob.value += 1
-                val shortName = input.label.take(22).ifBlank { "field" }
-                updateStatus("Filling $shortName...")
-                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType}: Filling '$shortName' -> '$ans'.")
+                val shortName = qLabel.take(22).ifBlank { "field" }
+                updateStatus("Answering $shortName...")
+                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType}: '$shortName' -> '$ans'.")
                 fillElement(input, ans)
                 if (labelLow.contains("country") && !labelLow.contains("code")) {
                     AgentState.awaitingCountryPickThisJob.value = true
@@ -253,9 +320,27 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 8. Answer unchecked Yes/No options matching candidate rules.
-        if (answerYesNoOptions(snapshot)) {
+        // 8. Answer each radio/checkbox question group INDEPENDENTLY using its own exact question text.
+        if (answerQuestionOptions(snapshot)) {
             return
+        }
+
+        // 8.5. Open any unselected "Select an option" dropdown (e.g., LinkedIn English proficiency *).
+        for (dd in snapshot.dropdowns) {
+            if (PageAnalyzer.isDropdownPlaceholder(dd.currentValue)) {
+                val qText = dd.questionContext.ifBlank { dd.label }
+                val ddKey = "dd:${snapshot.screenHash}:${qText.lowercase(Locale.getDefault()).take(24)}"
+                if (!AgentState.attemptedKeysThisJob.contains(ddKey)) {
+                    AgentState.attemptedKeysThisJob.add(ddKey)
+                    AgentState.pendingDropdownQuestion = qText
+                    AgentState.pendingDropdownSince = System.currentTimeMillis()
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("Opening '${qText.take(18)}'...")
+                    AgentState.log("[${snapshot.portalLabel()}] Opening dropdown for '$qText'.")
+                    tapElement(dd)
+                    return
+                }
+            }
         }
 
         // 9. Prioritized action buttons — NEVER click Save / Bookmark / Follow / Share!
@@ -345,9 +430,8 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 10. Optional Gemini Cloud AI reasoning for unfamiliar custom portals when AI Backend URL is configured.
-        val serverUrl = AgentState.rules.value.aiServerUrl.trim()
-        if (serverUrl.isNotBlank() && !aiInFlight && (snapshot.inputs.isNotEmpty() || snapshot.buttons.isNotEmpty())) {
+        // 10. Optional Gemini Cloud AI reasoning fallback for unfamiliar custom portals when AI Backend URL is configured.
+        if (!AgentState.rules.value.aiFirstMode && serverUrl.isNotBlank() && !aiInFlight && (snapshot.inputs.isNotEmpty() || snapshot.buttons.isNotEmpty() || snapshot.options.isNotEmpty())) {
             val aiKey = "ai:${snapshot.screenHash}"
             if (!AgentState.attemptedKeysThisJob.contains(aiKey)) {
                 AgentState.attemptedKeysThisJob.add(aiKey)
@@ -373,9 +457,20 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 11. Smart scroll (ONLY as last resort, stops cleanly at bottom of page and auto-advances in queue mode!).
+        // 11. Smart scroll — NEVER throw away a half-completed application form just because one new question needs you!
         if (AgentState.unchangedScrolls >= 3 || AgentState.scrollCountThisJob.value >= 12) {
-            AgentState.log("[${snapshot.portalLabel()}] Reached bottom or no actionable button left (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn).")
+            val hasUnansweredRequired = snapshot.pageType == PageType.APPLICATION_FORM && (
+                snapshot.errorMessages.isNotEmpty() ||
+                    snapshot.dropdowns.any { PageAnalyzer.isDropdownPlaceholder(it.currentValue) }
+                )
+            if (hasUnansweredRequired) {
+                val hint = snapshot.dropdowns.firstOrNull { PageAnalyzer.isDropdownPlaceholder(it.currentValue) }?.questionContext
+                    ?: snapshot.errorMessages.firstOrNull()
+                    ?: "required field"
+                pauseForUserOnForm("Answer: ${hint.take(22)}")
+                return
+            }
+            AgentState.log("[${snapshot.portalLabel()}] Reached bottom or no actionable button left (${snapshot.inputs.size} in, ${snapshot.dropdowns.size} dd, ${snapshot.buttons.size} btn).")
             if (AgentState.queueMode.value) {
                 job?.let { AgentState.setJobStatus(it, JobStatus.PAUSED) }
                 advanceOrStop("Paused — moving to next...", 1800L, job?.id)
@@ -387,10 +482,124 @@ class ApplyAccessibilityService : AccessibilityService() {
         tryScrollForward(root, snapshot, "Scanning further down...")
     }
 
+    private fun tryPickFromOpenDropdown(activeRoot: AccessibilityNodeInfo, job: JobItem?): Boolean {
+        val question = AgentState.pendingDropdownQuestion
+        if (question.isBlank()) return false
+
+        // Scan both popup windows (native Spinner / AlertDialog) and the active window (BottomSheet).
+        val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
+        runCatching {
+            windows?.forEach { w ->
+                val wr = w.root
+                if (wr != null && wr != activeRoot) candidateRoots.add(wr)
+            }
+        }
+        candidateRoots.add(activeRoot)
+
+        val ignoreSet = setOf(
+            "select an option", "select option", "select...", "select", "choose an option",
+            "back", "next", "review", "submit", "submit application", "cancel", "close",
+            "done", "dismiss", "ok", "save", "additional questions", "this field is required"
+        )
+
+        for (r in candidateRoots) {
+            val snap = PageAnalyzer.analyze(r, r.packageName?.toString().orEmpty())
+            val choiceElements = (snap.options + snap.buttons)
+                .filter { el ->
+                    val l = el.label.trim().lowercase(Locale.getDefault())
+                    l.length in 2..60 &&
+                        l !in ignoreSet &&
+                        !l.equals(question.trim(), ignoreCase = true) &&
+                        !l.endsWith("*") &&
+                        !l.matches(Regex("""\d+\s*/\s*\d+\s*pages?"""))
+                }
+                .distinctBy { it.label.trim().lowercase(Locale.getDefault()) }
+
+            if (choiceElements.size < 2) continue
+
+            // When AI-First mode is enabled and server URL is set, let Gemini read the dropdown choices FIRST!
+            val serverUrl = AgentState.rules.value.aiServerUrl.trim()
+            if (AgentState.rules.value.aiFirstMode && serverUrl.isNotBlank() && !aiInFlight) {
+                val aiDropKey = "ai-dd:${question.lowercase(Locale.getDefault()).take(24)}:${choiceElements.size}"
+                if (!AgentState.attemptedKeysThisJob.contains(aiDropKey)) {
+                    AgentState.attemptedKeysThisJob.add(aiDropKey)
+                    val snapJson = snap.toSafeJson()
+                    val rulesNow = AgentState.rules.value
+                    val historyNow = AgentState.aiActionHistory.toList() + "Opened dropdown for '$question'"
+                    aiInFlight = true
+                    updateStatus("AI picking option...")
+                    aiExecutor.execute {
+                        val decision = AiDecisionClient.requestDecision(serverUrl, snapJson, rulesNow, historyNow)
+                        mainHandler.post {
+                            aiInFlight = false
+                            if (decision != null && (decision.action == "select_option" || decision.action == "click")) {
+                                AgentState.aiServerLive.value = true
+                                AgentState.pendingDropdownQuestion = ""
+                                applyAiDecision(decision, snap, r)
+                            } else {
+                                AgentState.aiServerLive.value = false
+                                AgentState.pendingDropdownQuestion = ""
+                                pauseForUserOnForm("Pick: ${question.take(22)}")
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+
+            val chosenLabel = QuestionBrain.chooseOption(
+                question,
+                choiceElements.map { it.label },
+                AgentState.rules.value
+            )
+            if (chosenLabel != null) {
+                val target = choiceElements.firstOrNull {
+                    it.label.trim().equals(chosenLabel.trim(), ignoreCase = true)
+                }
+                if (target != null) {
+                    AgentState.pendingDropdownQuestion = ""
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("Picked '${target.label.take(16)}'")
+                    AgentState.log("[Local] Dropdown Q: '${question.take(36)}' -> '${target.label}'.")
+                    AgentState.recordAgentStep("Selected '${target.label}' for '$question'")
+                    tapElement(target)
+                    return true
+                }
+            }
+
+            AgentState.pendingDropdownQuestion = ""
+            pauseForUserOnForm("Pick: ${question.take(22)}")
+            AgentState.log("[${snap.portalLabel()}] New dropdown needs your pick: '$question' (${job?.company ?: "job"}). Tap an option then Go.")
+            return true
+        }
+        return false
+    }
+
+    private fun pauseForUserOnForm(msg: String) {
+        AgentState.pausedForUserInput.value = true
+        updateStatus(msg)
+        AgentState.log("Paused on form — $msg (tap Resume after answering).")
+        AgentState.addTrace("PAUSED", "Form Input Needed", msg, "Waiting on screen so your progress is not lost.", "phone")
+        pushSyncAsync(force = true)
+    }
+
+    private fun pushSyncAsync(force: Boolean = false) {
+        val rulesSnapshot = AgentState.rules.value
+        if (rulesSnapshot.aiServerUrl.isBlank() || rulesSnapshot.syncToken.length < 24) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSyncPushAt < 5000L) return
+        lastSyncPushAt = now
+        syncExecutor.execute {
+            runCatching { SyncClient.pushAndPull(rulesSnapshot) }
+        }
+    }
+
     private fun applyAiDecision(decision: AiDecision, snapshot: PageSnapshot, root: AccessibilityNodeInfo) {
         when (decision.action) {
             "pause_login" -> {
                 AgentState.activeJob()?.let { AgentState.setJobStatus(it, JobStatus.PAUSED) }
+                AgentState.addTrace("PAUSED", decision.fieldLabel.ifBlank { snapshot.portalLabel() }, "Action needed", decision.reason, "gemini")
+                pushSyncAsync(force = true)
                 stopWithStatus("Paused: ${decision.reason.take(28)}")
             }
             "done_applied" -> {
@@ -398,14 +607,36 @@ class ApplyAccessibilityService : AccessibilityService() {
                 AgentState.isRunning.value = false
                 updateStatus("Applied!")
                 AgentState.log("[AI] Marked Applied: ${decision.reason}")
+                AgentState.addTrace("DONE", AgentState.activeJob()?.company ?: snapshot.portalLabel(), "Applied", decision.reason, "gemini")
+                pushSyncAsync(force = true)
                 mainHandler.postDelayed({ hideOverlay() }, 3000L)
             }
             "click" -> {
                 val target = snapshot.elements.firstOrNull { it.id == decision.elementId }
                 if (target != null && !isDangerousLabel(target.label)) {
                     AgentState.actionCountThisJob.value += 1
+                    val isDd = target.kind == ElementKind.DROPDOWN
+                    if (isDd) {
+                        AgentState.pendingDropdownQuestion = target.questionContext.ifBlank { target.label }
+                        AgentState.pendingDropdownSince = System.currentTimeMillis()
+                    }
                     updateStatus("AI: ${target.label.take(18)}")
-                    AgentState.log("[AI] Clicking '${target.label}' (${decision.reason})")
+                    AgentState.log("[Gemini AI] Clicking '${target.label}' (${decision.reason})")
+                    AgentState.recordAgentStep("AI clicked '${target.label}' (${decision.reason})")
+                    AgentState.addTrace(if (isDd) "DROPDOWN" else "CLICK", target.questionContext.ifBlank { target.label }, target.label, decision.reason, "gemini")
+                    pushSyncAsync()
+                    tapElement(target)
+                }
+            }
+            "select_option" -> {
+                val target = snapshot.elements.firstOrNull { it.id == decision.elementId }
+                if (target != null && !isDangerousLabel(target.label)) {
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("AI: '${target.label.take(16)}'")
+                    AgentState.log("[Gemini AI] Selected '${target.label}' for '${target.questionContext.take(36)}' (${decision.reason})")
+                    AgentState.recordAgentStep("AI selected '${target.label}' for '${target.questionContext.take(40)}'")
+                    AgentState.addTrace("DROPDOWN", target.questionContext.ifBlank { target.label }, target.label, decision.reason, "gemini")
+                    pushSyncAsync()
                     tapElement(target)
                 }
             }
@@ -414,11 +645,17 @@ class ApplyAccessibilityService : AccessibilityService() {
                 if (target != null && decision.value.isNotBlank()) {
                     AgentState.actionCountThisJob.value += 1
                     updateStatus("AI: Filling ${target.label.take(16)}")
-                    AgentState.log("[AI] Filling '${target.label}' (${decision.reason})")
+                    AgentState.log("[Gemini AI] Filled '${target.label}' -> '${decision.value}' (${decision.reason})")
+                    AgentState.recordAgentStep("AI filled '${target.label.take(36)}' -> '${decision.value.take(40)}'")
+                    AgentState.addTrace(if (target.errorMessage.isNotBlank()) "FIX" else "FILL", target.questionContext.ifBlank { target.label }, decision.value, decision.reason, "gemini")
+                    pushSyncAsync()
                     fillElement(target, decision.value)
                 }
             }
-            "scroll_down" -> tryScrollForward(root, snapshot, "AI: Scrolling down...")
+            "scroll_down" -> {
+                AgentState.addTrace("OBSERVE", snapshot.portalLabel(), "Scroll down", decision.reason, "gemini")
+                tryScrollForward(root, snapshot, "AI: Scrolling down...")
+            }
             else -> updateStatus("AI: Waiting...")
         }
     }
@@ -601,20 +838,21 @@ class ApplyAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun answerYesNoOptions(snapshot: PageSnapshot): Boolean {
-        val contextJoined = snapshot.headings.joinToString(" ").lowercase(Locale.getDefault())
-        val choice = AgentState.yesNoPreferenceForQuestion(contextJoined) ?: return false
-        val unchecked = snapshot.options.firstOrNull {
-            !it.checked && it.label.trim().equals(choice, ignoreCase = true)
-        }
-        if (unchecked != null) {
-            val key = "opt:${snapshot.screenHash}:${unchecked.id}"
+    private fun answerQuestionOptions(snapshot: PageSnapshot): Boolean {
+        if (snapshot.options.isEmpty()) return false
+        val grouped = snapshot.options.groupBy { it.questionContext.ifBlank { snapshot.headings.lastOrNull().orEmpty() } }
+        for ((question, opts) in grouped) {
+            if (question.isBlank() || opts.isEmpty()) continue
+            val chosenLabel = QuestionBrain.chooseOption(question, opts.map { it.label }, AgentState.rules.value) ?: continue
+            val target = opts.firstOrNull { it.label.trim().equals(chosenLabel.trim(), ignoreCase = true) } ?: continue
+            if (target.checked) continue
+            val key = "opt:${snapshot.screenHash}:${question.lowercase(Locale.getDefault()).take(24)}:${target.label.lowercase(Locale.getDefault())}"
             if (!AgentState.attemptedKeysThisJob.contains(key)) {
                 AgentState.attemptedKeysThisJob.add(key)
                 AgentState.actionCountThisJob.value += 1
-                updateStatus("Selecting '$choice'...")
-                AgentState.log("[${snapshot.portalLabel()}] Selected '$choice' for screening question.")
-                tapElement(unchecked)
+                updateStatus("Picking '${target.label.take(14)}'...")
+                AgentState.log("[${snapshot.portalLabel()}] Q: '${question.take(40)}' -> '${target.label}'.")
+                tapElement(target)
                 return true
             }
         }
@@ -755,12 +993,26 @@ class ApplyAccessibilityService : AccessibilityService() {
                     maxLines = 1
                     setPadding(0, 0, dp(10), 0)
                 }
+                val resumeBtn = TextView(this).apply {
+                    text = "Go"
+                    setTextColor(Color.parseColor("#86EFAC"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(4), dp(2), dp(8), dp(2))
+                    setOnClickListener {
+                        AgentState.pausedForUserInput.value = false
+                        AgentState.unchangedScrolls = 0
+                        updateStatus("Resuming...")
+                        runAgentCycle()
+                    }
+                }
                 val skipBtn = TextView(this).apply {
                     text = "Skip"
                     setTextColor(Color.parseColor("#93C5FD"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setPadding(dp(4), dp(2), dp(8), dp(2))
                     setOnClickListener {
+                        AgentState.pausedForUserInput.value = false
+                        AgentState.pendingDropdownQuestion = ""
                         val current = AgentState.activeJob()
                         if (current != null) AgentState.setJobStatus(current, JobStatus.PAUSED)
                         if (AgentState.queueMode.value) {
@@ -782,6 +1034,7 @@ class ApplyAccessibilityService : AccessibilityService() {
                     }
                 }
                 container.addView(label)
+                container.addView(resumeBtn)
                 container.addView(skipBtn)
                 container.addView(stopBtn)
 

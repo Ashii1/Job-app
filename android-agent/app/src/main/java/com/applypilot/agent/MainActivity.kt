@@ -17,19 +17,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
+// Exact shared ApplyPilot design tokens matching Web Preview
 private val BrandBlue = Color(0xFF1D4ED8)
 private val SlateInk = Color(0xFF0F172A)
+private val SlateBody = Color(0xFF334155)
 private val SlateMuted = Color(0xFF64748B)
 private val SlateBorder = Color(0xFFE2E8F0)
 private val SurfaceBg = Color(0xFFF8FAFC)
 private val SuccessGreen = Color(0xFF15803D)
 private val WarningAmber = Color(0xFFB45309)
+private val DangerRed = Color(0xFFB91C1C)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,37 +61,76 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// Identical 3 tabs as the Web Preview
 private enum class AgentTab(val title: String) {
-    DISCOVER("Discover"),
-    APPROVED("Approved"),
-    RULES("Rules")
+    AGENT("Agent"),
+    APPLIED("Applied"),
+    RESUME("Resume")
 }
 
 @Composable
 private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var activeTab by remember { mutableStateOf(AgentTab.DISCOVER) }
+    var activeTab by remember { mutableStateOf(AgentTab.AGENT) }
     var isSearching by remember { mutableStateOf(false) }
+    var isSyncing by remember { mutableStateOf(false) }
 
     val connected by AgentState.isServiceConnected
     val running by AgentState.isRunning
     val autoSubmit by AgentState.autoSubmit
     val rules by AgentState.rules
+    val aiLive by AgentState.aiServerLive
+    val syncStatus by AgentState.syncStatusMsg
     val searchSummary by AgentState.lastSearchSummary
 
-    val matchedJobs = AgentState.jobs.filter { it.status.value == JobStatus.MATCHED }
-    val approvedJobs = AgentState.jobs.filter {
+    // Auto-check AI Brain + Pull synced Web Preview data on launch
+    LaunchedEffect(Unit) {
+        val currentRules = AgentState.rules.value
+        if (currentRules.aiServerUrl.isNotBlank()) {
+            val aiStatus = withContext(Dispatchers.IO) {
+                AiDecisionClient.checkServerStatus(currentRules.aiServerUrl)
+            }
+            AgentState.aiServerLive.value = aiStatus.live
+            AgentState.aiServerStatusMsg.value = aiStatus.message
+            if (currentRules.syncToken.trim().length >= 24) {
+                val synced = withContext(Dispatchers.IO) {
+                    SyncClient.pushAndPull(currentRules)
+                }
+                AgentState.syncStatusMsg.value = synced.message
+            }
+        }
+    }
+
+    val queuedJobs = AgentState.jobs.filter {
         it.status.value in listOf(
             JobStatus.APPROVED,
+            JobStatus.MATCHED,
             JobStatus.APPLYING,
-            JobStatus.PAUSED,
-            JobStatus.APPLIED,
-            JobStatus.ALREADY_APPLIED
+            JobStatus.PAUSED
         )
     }
-    val readyToApplyCount = AgentState.jobs.count {
-        it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED
+    val appliedJobs = AgentState.jobs.filter {
+        it.status.value in listOf(JobStatus.APPLIED, JobStatus.ALREADY_APPLIED)
+    }
+    val totalJobsCount = AgentState.jobs.size
+
+    val runSync: () -> Unit = {
+        if (!isSyncing) {
+            isSyncing = true
+            scope.launch {
+                val r = AgentState.rules.value
+                if (r.aiServerUrl.isNotBlank()) {
+                    val aiRes = withContext(Dispatchers.IO) { AiDecisionClient.checkServerStatus(r.aiServerUrl) }
+                    AgentState.aiServerLive.value = aiRes.live
+                    AgentState.aiServerStatusMsg.value = aiRes.message
+                }
+                val res = withContext(Dispatchers.IO) { SyncClient.pushAndPull(r) }
+                AgentState.syncStatusMsg.value = res.message
+                AgentState.log(res.message)
+                isSyncing = false
+            }
+        }
     }
 
     Scaffold(
@@ -107,16 +152,23 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "ApplyPilot Agent",
+                                "ApplyPilot",
                                 fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                                 color = SlateInk
                             )
                             Text(
-                                if (connected) "Accessibility Enabled" else "Accessibility Off",
+                                buildString {
+                                    append(if (aiLive) "Gemini Live" else "AI Offline")
+                                    append(" · ")
+                                    append(if (connected) "Agent On" else "Enable Access")
+                                    if (AgentState.lastSyncedAt.value.isNotBlank()) {
+                                        append(" · Synced")
+                                    }
+                                },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = if (connected) SuccessGreen else WarningAmber
+                                color = if (aiLive && connected) SuccessGreen else WarningAmber
                             )
                         }
                         if (!connected) {
@@ -131,7 +183,11 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                                 onClick = { AgentState.stopAgent("Agent stopped by user.") },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             ) {
-                                Text("Stop", fontSize = 12.sp)
+                                Text("Stop", fontSize = 12.sp, color = WarningAmber)
+                            }
+                        } else {
+                            TextButton(onClick = runSync, enabled = !isSyncing) {
+                                Text(if (isSyncing) "Syncing..." else "Sync", fontSize = 12.sp)
                             }
                         }
                     }
@@ -146,15 +202,15 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 10.dp, horizontal = 8.dp),
+                            .padding(vertical = 8.dp, horizontal = 8.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
                         AgentTab.entries.forEach { tab ->
                             val selected = activeTab == tab
                             val countBadge = when (tab) {
-                                AgentTab.DISCOVER -> matchedJobs.size
-                                AgentTab.APPROVED -> readyToApplyCount
-                                AgentTab.RULES -> 0
+                                AgentTab.AGENT -> queuedJobs.size
+                                AgentTab.APPLIED -> appliedJobs.size
+                                AgentTab.RESUME -> 0
                             }
                             TextButton(
                                 onClick = { activeTab = tab },
@@ -175,43 +231,72 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
         }
     ) { innerPadding ->
         when (activeTab) {
-            AgentTab.DISCOVER -> DiscoverTab(
+            AgentTab.AGENT -> AgentTabView(
                 modifier = Modifier.padding(innerPadding),
-                keywordsInitial = rules.keywords,
-                locationInitial = rules.locationFilter,
+                rules = rules,
+                connected = connected,
+                running = running,
+                aiLive = aiLive,
+                syncStatus = syncStatus,
+                autoSubmit = autoSubmit,
                 isSearching = isSearching,
+                isSyncing = isSyncing,
                 searchSummary = searchSummary,
-                matchedJobs = matchedJobs,
+                queuedJobs = queuedJobs,
+                appliedCount = appliedJobs.size,
+                totalCount = totalJobsCount,
+                onToggleAutoSubmit = { AgentState.setAutoSubmit(it) },
+                onEnableAccessibility = onOpenAccessibilitySettings,
+                onSyncNow = runSync,
                 onSearch = { kw, loc ->
                     AgentState.saveRules(rules.copy(keywords = kw, locationFilter = loc))
                     isSearching = true
                     scope.launch {
                         val outcome = JobSearchClient.searchMatchingJobs(kw, loc)
                         val added = AgentState.mergeDiscoveredJobs(outcome.jobs)
-                        AgentState.lastSearchSummary.value = "${outcome.summary} ($added new)"
+                        AgentState.approveAllMatched()
+                        AgentState.lastSearchSummary.value = "${outcome.summary} ($added new, queued)"
+                        AgentState.addTrace(
+                            "OBSERVE",
+                            "Live Job Discovery",
+                            "${added} new job(s)",
+                            outcome.summary,
+                            "phone",
+                            ""
+                        )
                         AgentState.log(outcome.summary)
+                        if (rules.syncToken.trim().length >= 24 && rules.aiServerUrl.isNotBlank()) {
+                            withContext(Dispatchers.IO) { SyncClient.pushAndPull(AgentState.rules.value) }
+                        }
                         isSearching = false
                     }
                 },
-                onOpenPortalSearch = { portal, kw, loc ->
-                    AgentState.saveRules(rules.copy(keywords = kw, locationFilter = loc))
-                    val opened = AppLauncher.openNativePortalSearch(context, portal, kw, loc)
-                    AgentState.log(
-                        if (opened) "Opened ${portal.replaceFirstChar { it.uppercase() }} search."
-                        else "Could not open $portal search."
-                    )
+                onLaunchQueue = { firstJob ->
+                    AgentState.addTrace("THINK", firstJob.company, "Auto-Apply Queue", "Launching signed-in app for autonomous apply.", "phone", firstJob.company)
+                    AgentState.armJob(firstJob, enableQueue = true)
+                    val ok = AppLauncher.openJobInSourceApp(context, firstJob)
+                    if (!ok) {
+                        AgentState.stopAgent("Could not open ${firstJob.targetAppLabel()} for ${firstJob.company}.")
+                    }
                 },
-                onApproveAll = {
-                    val count = AgentState.approveAllMatched()
-                    AgentState.log("Approved $count job(s) for auto-apply.")
-                    if (count > 0) activeTab = AgentTab.APPROVED
+                onLaunchJob = { job ->
+                    AgentState.addTrace("THINK", job.company, job.targetAppLabel(), "Launching autonomous agent on ${job.role}.", "phone", job.company)
+                    AgentState.armJob(job, enableQueue = false)
+                    val ok = AppLauncher.openJobInSourceApp(context, job)
+                    if (!ok) {
+                        AgentState.stopAgent("Could not open ${job.targetAppLabel()} for ${job.company}.")
+                    }
                 },
                 onApproveOne = { job ->
                     AgentState.setJobStatus(job, JobStatus.APPROVED)
-                    AgentState.log("Approved: ${job.role} at ${job.company}")
+                    AgentState.addTrace("VERIFY", job.company, "Approved", "Queued for auto-apply.", "phone", job.company)
                 },
                 onSkipOne = { job ->
                     AgentState.setJobStatus(job, JobStatus.SKIPPED)
+                },
+                onOpenPortalSearch = { portal, kw, loc ->
+                    AgentState.saveRules(rules.copy(keywords = kw, locationFilter = loc))
+                    AppLauncher.openNativePortalSearch(context, portal, kw, loc)
                 },
                 onAddManualUrl = { url ->
                     val platform = AppLauncher.inferPlatform(url)
@@ -222,92 +307,173 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                         platform = platform,
                         jobUrl = url,
                         location = "India",
-                        source = "Manual Link",
+                        source = "Added Link",
                         status = mutableStateOf(JobStatus.APPROVED)
                     )
                     AgentState.jobs.add(0, item)
                     AgentState.persistJobs()
-                    AgentState.log("Added & approved link for ${item.targetAppLabel()}.")
-                    activeTab = AgentTab.APPROVED
-                }
+                    AgentState.addTrace("OBSERVE", item.company, "Added URL", "Queued for autonomous apply.", "phone", item.company)
+                },
+                onOpenResume = { activeTab = AgentTab.RESUME },
+                onOpenApplied = { activeTab = AgentTab.APPLIED }
             )
 
-            AgentTab.APPROVED -> ApprovedTab(
+            AgentTab.APPLIED -> AppliedTabView(
                 modifier = Modifier.padding(innerPadding),
-                connected = connected,
-                running = running,
-                autoSubmit = autoSubmit,
-                approvedJobs = approvedJobs,
-                onToggleAutoSubmit = { AgentState.setAutoSubmit(it) },
-                onEnableAccessibility = onOpenAccessibilitySettings,
-                onLaunchJob = { job ->
-                    AgentState.armJob(job, enableQueue = false)
-                    val ok = AppLauncher.openJobInSourceApp(context, job)
-                    if (!ok) {
-                        AgentState.stopAgent("Could not open ${job.targetAppLabel()} for ${job.company}.")
-                    }
-                },
-                onLaunchQueue = { firstJob ->
-                    AgentState.armJob(firstJob, enableQueue = true)
-                    val ok = AppLauncher.openJobInSourceApp(context, firstJob)
-                    if (!ok) {
-                        AgentState.stopAgent("Could not open ${firstJob.targetAppLabel()} for ${firstJob.company}.")
-                    }
-                },
-                onStopAgent = { AgentState.stopAgent("Agent paused by user.") },
-                onMarkApplied = { job -> AgentState.setJobStatus(job, JobStatus.APPLIED) },
+                appliedJobs = appliedJobs,
                 onRemoveJob = { job ->
                     AgentState.jobs.remove(job)
                     AgentState.persistJobs()
                 },
-                onGoDiscover = { activeTab = AgentTab.DISCOVER }
+                onGoAgent = { activeTab = AgentTab.AGENT }
             )
 
-            AgentTab.RULES -> RulesTab(
+            AgentTab.RESUME -> ResumeTabView(
                 modifier = Modifier.padding(innerPadding),
                 initialRules = rules,
+                syncStatus = syncStatus,
                 onSave = { updated ->
                     AgentState.saveRules(updated)
-                    AgentState.log("Saved auto-fill profile rules.")
-                }
+                    AgentState.log("Saved profile & sync settings.")
+                },
+                onSyncNow = runSync
             )
         }
     }
 }
 
 @Composable
-private fun DiscoverTab(
+private fun AgentTabView(
     modifier: Modifier,
-    keywordsInitial: String,
-    locationInitial: String,
+    rules: CandidateRules,
+    connected: Boolean,
+    running: Boolean,
+    aiLive: Boolean,
+    syncStatus: String,
+    autoSubmit: Boolean,
     isSearching: Boolean,
+    isSyncing: Boolean,
     searchSummary: String,
-    matchedJobs: List<JobItem>,
+    queuedJobs: List<JobItem>,
+    appliedCount: Int,
+    totalCount: Int,
+    onToggleAutoSubmit: (Boolean) -> Unit,
+    onEnableAccessibility: () -> Unit,
+    onSyncNow: () -> Unit,
     onSearch: (String, String) -> Unit,
-    onOpenPortalSearch: (String, String, String) -> Unit,
-    onApproveAll: () -> Unit,
+    onLaunchQueue: (JobItem) -> Unit,
+    onLaunchJob: (JobItem) -> Unit,
     onApproveOne: (JobItem) -> Unit,
     onSkipOne: (JobItem) -> Unit,
-    onAddManualUrl: (String) -> Unit
+    onOpenPortalSearch: (String, String, String) -> Unit,
+    onAddManualUrl: (String) -> Unit,
+    onOpenResume: () -> Unit,
+    onOpenApplied: () -> Unit
 ) {
-    var keywords by remember(keywordsInitial) { mutableStateOf(keywordsInitial) }
-    var locationFilter by remember(locationInitial) { mutableStateOf(locationInitial) }
-    var showManual by remember { mutableStateOf(false) }
+    var keywords by remember(rules.keywords) { mutableStateOf(rules.keywords) }
+    var locationFilter by remember(rules.locationFilter) { mutableStateOf(rules.locationFilter) }
+    var showAddUrl by remember { mutableStateOf(false) }
     var manualUrl by remember { mutableStateOf("") }
+
+    val nextReady = queuedJobs.firstOrNull {
+        it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 16.dp),
+        contentPadding = PaddingValues(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 1. Candidate Strip (matches Web Preview exactly)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 border = BorderStroke(1.dp, SlateBorder),
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(10.dp)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Search Matching Jobs", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SlateInk)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "${rules.fullName} · ${rules.experienceYears}+ yrs",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SlateInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${rules.preferredLocations} · Notice ${rules.noticePeriodDays}d",
+                            fontSize = 11.sp,
+                            color = SlateMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(onClick = onOpenResume) {
+                        Text("Resume", fontSize = 12.sp, color = BrandBlue, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
+        // 2. Honest 3-Column KPI Strip (matches Web Preview exactly)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, SlateBorder),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+                    Column(modifier = Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Text("Queued", fontSize = 11.sp, color = SlateMuted)
+                        Text("${queuedJobs.size}", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = BrandBlue)
+                    }
+                    Box(modifier = Modifier.width(1.dp).height(40.dp).background(SlateBorder))
+                    Column(modifier = Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Text("Applied", fontSize = 11.sp, color = SlateMuted)
+                        Text("$appliedCount", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = SuccessGreen)
+                    }
+                    Box(modifier = Modifier.width(1.dp).height(40.dp).background(SlateBorder))
+                    Column(modifier = Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Text("Total", fontSize = 11.sp, color = SlateMuted)
+                        Text("$totalCount", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = SlateInk)
+                    }
+                }
+            }
+        }
+
+        // 3. Autonomous AI Agent Control Card (matches Web Preview)
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, SlateBorder),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Autonomous AI Agent", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SlateInk)
+                        Text(
+                            if (aiLive) "Gemini Live" else "AI Offline",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (aiLive) SuccessGreen else WarningAmber
+                        )
+                    }
+
+                    Text(
+                        "Status: ${AgentState.liveStatusText.value} · $syncStatus",
+                        fontSize = 11.sp,
+                        color = SlateMuted
+                    )
+
                     OutlinedTextField(
                         value = keywords,
                         onValueChange = { keywords = it },
@@ -322,134 +488,140 @@ private fun DiscoverTab(
                             "remote" to "Remote",
                             "all_india" to "All India"
                         ).forEach { (key, label) ->
-                            val active = locationFilter == key
                             FilterChip(
-                                selected = active,
+                                selected = locationFilter == key,
                                 onClick = { locationFilter = key },
-                                label = { Text(label, fontSize = 12.sp) }
+                                label = { Text(label, fontSize = 11.sp) }
                             )
                         }
                     }
 
-                    Button(
-                        onClick = { onSearch(keywords, locationFilter) },
-                        enabled = !isSearching,
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (isSearching) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-apply & submit without pausing", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = SlateInk)
+                            Text("Uses Gemini AI + Resume + Dropdowns", fontSize = 11.sp, color = SlateMuted)
+                        }
+                        Switch(checked = autoSubmit, onCheckedChange = onToggleAutoSubmit)
+                    }
+
+                    if (!connected) {
+                        Button(
+                            onClick = onEnableAccessibility,
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Text("Enable Accessibility Permission")
+                        }
+                    } else if (nextReady != null) {
+                        Button(
+                            onClick = { onLaunchQueue(nextReady) },
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text(
+                                if (queuedJobs.size > 1) "Start Auto-Apply Queue (${queuedJobs.size} jobs)"
+                                else "Start AI Agent on ${nextReady.company}"
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Searching live jobs...")
-                        } else {
-                            Text("Find Matching Jobs")
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { onSearch(keywords, locationFilter) },
+                            enabled = !isSearching,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isSearching) "Finding..." else "Find Live Jobs", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onSyncNow,
+                            enabled = !isSyncing,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (isSyncing) "Syncing..." else "Sync Web Data", fontSize = 12.sp)
                         }
                     }
 
                     if (searchSummary.isNotBlank()) {
-                        Text(searchSummary, fontSize = 12.sp, color = SlateMuted)
+                        Text(searchSummary, fontSize = 11.sp, color = SlateMuted)
+                    }
+
+                    HorizontalDivider(color = SlateBorder)
+                    Text("Open filtered search in app:", fontSize = 11.sp, color = SlateMuted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf("naukri" to "Naukri", "linkedin" to "LinkedIn", "indeed" to "Indeed").forEach { (id, lbl) ->
+                            OutlinedButton(
+                                onClick = { onOpenPortalSearch(id, keywords, locationFilter) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                            ) { Text(lbl, fontSize = 11.sp, maxLines = 1) }
+                        }
                     }
                 }
             }
         }
 
+        // 4. Live Step-by-Step AI Agent Execution Trace (Full Detailing)
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 border = BorderStroke(1.dp, SlateBorder),
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(10.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Browse Inside Installed Apps", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = SlateInk)
-                    Text(
-                        "Naukri & Indeed block background search from mobile apps. Tap below to open filtered searches directly inside each app.",
-                        fontSize = 11.sp,
-                        color = SlateMuted
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = { onOpenPortalSearch("naukri", keywords, locationFilter) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) { Text("Naukri", fontSize = 12.sp, maxLines = 1) }
-                        OutlinedButton(
-                            onClick = { onOpenPortalSearch("linkedin", keywords, locationFilter) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) { Text("LinkedIn", fontSize = 12.sp, maxLines = 1) }
-                        OutlinedButton(
-                            onClick = { onOpenPortalSearch("indeed", keywords, locationFilter) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) { Text("Indeed", fontSize = 12.sp, maxLines = 1) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Live AI Agent Trace", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = SlateInk)
+                        Text("${AgentState.trace.size} steps", fontSize = 11.sp, color = SlateMuted)
                     }
-                }
-            }
-        }
-
-        if (matchedJobs.isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Pending Approval (${matchedJobs.size})",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                        color = SlateInk
-                    )
-                    TextButton(onClick = onApproveAll) {
-                        Text("Approve All", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            items(matchedJobs, key = { it.id }) { job ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    border = BorderStroke(1.dp, SlateBorder),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (AgentState.trace.isEmpty()) {
                         Text(
-                            job.role,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 14.sp,
-                            color = SlateInk,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "${job.company} · ${job.location}",
-                            fontSize = 12.sp,
-                            color = SlateMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            "Opens in ${job.targetAppLabel()} · ${job.source}",
+                            "Every Observe, Think, Fill, Dropdown, Error-Fix, and Submit step appears here and syncs live to your Web Preview.",
                             fontSize = 11.sp,
-                            color = BrandBlue,
-                            fontWeight = FontWeight.Medium
+                            color = SlateMuted
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            Button(
-                                onClick = { onApproveOne(job) },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(vertical = 8.dp)
-                            ) {
-                                Text("Approve", fontSize = 13.sp)
+                    } else {
+                        AgentState.trace.take(12).forEach { step ->
+                            val phaseColor = when (step.phase) {
+                                "DONE", "VERIFY" -> SuccessGreen
+                                "PAUSED", "FIX" -> WarningAmber
+                                "BLOCKED" -> DangerRed
+                                else -> BrandBlue
                             }
-                            OutlinedButton(
-                                onClick = { onSkipOne(job) },
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceBg, RoundedCornerShape(6.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Text("Skip", fontSize = 13.sp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "${step.phase} · ${step.source.uppercase()}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = phaseColor,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Text(step.ts, fontSize = 10.sp, color = SlateMuted, fontFamily = FontFamily.Monospace)
+                                }
+                                Text(
+                                    "${step.target}${if (step.value.isNotBlank()) " → ${step.value}" else ""}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = SlateInk
+                                )
+                                if (step.reason.isNotBlank()) {
+                                    Text(step.reason, fontSize = 11.sp, color = SlateBody)
+                                }
                             }
                         }
                     }
@@ -457,15 +629,94 @@ private fun DiscoverTab(
             }
         }
 
+        // 5. Queued Jobs List (matches Web Preview)
         item {
-            TextButton(onClick = { showManual = !showManual }) {
-                Text(if (showManual) "Hide custom job link" else "+ Add a specific job link manually", fontSize = 12.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Queued (${queuedJobs.size})", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
+                TextButton(onClick = onOpenApplied) {
+                    Text("View Applied ($appliedCount)", fontSize = 12.sp, color = BrandBlue)
+                }
             }
-            if (showManual) {
+        }
+
+        if (queuedJobs.isEmpty()) {
+            item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     border = BorderStroke(1.dp, SlateBorder),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("No queued jobs yet", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = SlateInk)
+                        Text(
+                            "Tap Find Live Jobs or Sync Web Data to pull your exact Web Preview queue.",
+                            fontSize = 12.sp,
+                            color = SlateMuted
+                        )
+                    }
+                }
+            }
+        } else {
+            items(queuedJobs, key = { it.id }) { job ->
+                val st = job.status.value
+                val statusColor = when (st) {
+                    JobStatus.PAUSED -> WarningAmber
+                    JobStatus.APPLYING -> BrandBlue
+                    else -> BrandBlue
+                }
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    border = BorderStroke(1.dp, SlateBorder),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(job.role, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("${job.company} · ${job.location} · ${job.targetAppLabel()}", fontSize = 12.sp, color = SlateMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${st.label} · ${job.source}", fontSize = 11.sp, color = statusColor, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            if (st == JobStatus.MATCHED) {
+                                Button(
+                                    onClick = { onApproveOne(job) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(vertical = 8.dp)
+                                ) { Text("Approve", fontSize = 12.sp) }
+                            } else {
+                                Button(
+                                    enabled = connected,
+                                    onClick = { onLaunchJob(job) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        if (running && AgentState.activeJobId.value == job.id) "Running..."
+                                        else "Run AI Agent",
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onSkipOne(job) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            ) { Text("Skip", fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            TextButton(onClick = { showAddUrl = !showAddUrl }) {
+                Text(if (showAddUrl) "Hide job link input" else "+ Add specific job URL", fontSize = 12.sp)
+            }
+            if (showAddUrl) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    border = BorderStroke(1.dp, SlateBorder),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
@@ -481,13 +732,11 @@ private fun DiscoverTab(
                                 if (u.startsWith("https://") || u.startsWith("http://")) {
                                     onAddManualUrl(u)
                                     manualUrl = ""
-                                    showManual = false
+                                    showAddUrl = false
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Save & Approve Link")
-                        }
+                        ) { Text("Save & Queue Link") }
                     }
                 }
             }
@@ -496,171 +745,50 @@ private fun DiscoverTab(
 }
 
 @Composable
-private fun ApprovedTab(
+private fun AppliedTabView(
     modifier: Modifier,
-    connected: Boolean,
-    running: Boolean,
-    autoSubmit: Boolean,
-    approvedJobs: List<JobItem>,
-    onToggleAutoSubmit: (Boolean) -> Unit,
-    onEnableAccessibility: () -> Unit,
-    onLaunchJob: (JobItem) -> Unit,
-    onLaunchQueue: (JobItem) -> Unit,
-    onStopAgent: () -> Unit,
-    onMarkApplied: (JobItem) -> Unit,
+    appliedJobs: List<JobItem>,
     onRemoveJob: (JobItem) -> Unit,
-    onGoDiscover: () -> Unit
+    onGoAgent: () -> Unit
 ) {
-    val nextReady = approvedJobs.firstOrNull {
-        it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED
-    }
-    val readyCount = approvedJobs.count { it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED }
-    val appliedTotal = approvedJobs.count { it.status.value == JobStatus.APPLIED }
-
     LazyColumn(
         modifier = modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 16.dp),
+        contentPadding = PaddingValues(vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, SlateBorder),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Auto-click Submit", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
-                            Text("Fills fields & submits without pausing", fontSize = 11.sp, color = SlateMuted)
-                        }
-                        Switch(checked = autoSubmit, onCheckedChange = onToggleAutoSubmit)
-                    }
-                    Text(
-                        "Applied: $appliedTotal · Ready: ${approvedJobs.count { it.status.value == JobStatus.APPROVED }}",
-                        fontSize = 12.sp,
-                        color = SlateMuted
-                    )
-                    Text(
-                        "Agent: ${AgentState.liveStatusText.value}",
-                        fontSize = 11.sp,
-                        color = BrandBlue,
-                        fontWeight = FontWeight.Medium
-                    )
-                    if (!connected) {
-                        Button(onClick = onEnableAccessibility, modifier = Modifier.fillMaxWidth()) {
-                            Text("Enable Accessibility Permission")
-                        }
-                    } else if (nextReady != null) {
-                        Button(
-                            onClick = { onLaunchQueue(nextReady) },
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
-                        ) {
-                            Text(
-                                if (readyCount > 1) "Start Auto-Apply Queue ($readyCount jobs)"
-                                else "Open & Auto-Apply (${nextReady.targetAppLabel()})"
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (approvedJobs.isEmpty()) {
+        if (appliedJobs.isEmpty()) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     border = BorderStroke(1.dp, SlateBorder),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("No approved jobs yet", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text("No applied jobs yet", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
                         Text(
-                            "Go to Discover, tap Find Matching Jobs, and approve the ones you want ApplyPilot to open and submit.",
+                            "Completed applications from both this phone agent and your Web Preview appear here automatically.",
                             fontSize = 12.sp,
                             color = SlateMuted
                         )
-                        Button(onClick = onGoDiscover, modifier = Modifier.fillMaxWidth()) {
-                            Text("Find Matching Jobs")
+                        Button(onClick = onGoAgent, modifier = Modifier.fillMaxWidth()) {
+                            Text("Go to Agent")
                         }
                     }
                 }
             }
         } else {
-            items(approvedJobs, key = { it.id }) { job ->
-                val st = job.status.value
-                val statusColor = when (st) {
-                    JobStatus.APPLIED -> SuccessGreen
-                    JobStatus.PAUSED -> WarningAmber
-                    JobStatus.APPLYING -> BrandBlue
-                    else -> SlateMuted
-                }
+            items(appliedJobs, key = { it.id }) { job ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color.White),
                     border = BorderStroke(1.dp, SlateBorder),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(job.role, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("${job.company} · ${job.location}", fontSize = 12.sp, color = SlateMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${st.label} · ${job.targetAppLabel()}", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = statusColor)
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            if (st != JobStatus.APPLIED && st != JobStatus.ALREADY_APPLIED) {
-                                Button(
-                                    enabled = connected,
-                                    onClick = { onLaunchJob(job) },
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(vertical = 8.dp)
-                                ) {
-                                    Text(
-                                        if (running && AgentState.activeJobId.value == job.id) "Running..."
-                                        else "Open & Auto-Apply",
-                                        fontSize = 12.sp,
-                                        maxLines = 1
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = { onMarkApplied(job) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                                ) {
-                                    Text("Done", fontSize = 12.sp)
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = { onRemoveJob(job) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentPadding = PaddingValues(vertical = 8.dp)
-                                ) {
-                                    Text("Remove", fontSize = 12.sp)
-                                }
-                            }
-                        }
-                        if (running && AgentState.activeJobId.value == job.id) {
-                            TextButton(onClick = onStopAgent) {
-                                Text("Stop Agent", fontSize = 12.sp, color = WarningAmber)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (AgentState.logs.isNotEmpty()) {
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    border = BorderStroke(1.dp, SlateBorder),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Recent Activity", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        AgentState.logs.take(10).forEach { line ->
-                            Text(line, fontSize = 11.sp, color = SlateMuted)
+                        Text(job.role, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
+                        Text("${job.company} · ${job.location}", fontSize = 12.sp, color = SlateMuted)
+                        Text("${job.status.value.label} · ${job.targetAppLabel()}", fontSize = 11.sp, color = SuccessGreen, fontWeight = FontWeight.SemiBold)
+                        OutlinedButton(onClick = { onRemoveJob(job) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Remove", fontSize = 12.sp)
                         }
                     }
                 }
@@ -670,15 +798,16 @@ private fun ApprovedTab(
 }
 
 @Composable
-private fun RulesTab(
+private fun ResumeTabView(
     modifier: Modifier,
     initialRules: CandidateRules,
-    onSave: (CandidateRules) -> Unit
+    syncStatus: String,
+    onSave: (CandidateRules) -> Unit,
+    onSyncNow: () -> Unit
 ) {
     var firstName by remember(initialRules) { mutableStateOf(initialRules.firstName) }
     var lastName by remember(initialRules) { mutableStateOf(initialRules.lastName) }
     var email by remember(initialRules) { mutableStateOf(initialRules.email) }
-    var country by remember(initialRules) { mutableStateOf(initialRules.country) }
     var phone by remember(initialRules) { mutableStateOf(initialRules.phone) }
     var exp by remember(initialRules) { mutableStateOf(initialRules.experienceYears) }
     var notice by remember(initialRules) { mutableStateOf(initialRules.noticePeriodDays) }
@@ -690,36 +819,100 @@ private fun RulesTab(
     var skills by remember(initialRules) { mutableStateOf(initialRules.skills) }
     var linkedin by remember(initialRules) { mutableStateOf(initialRules.linkedinUrl) }
     var aiServerUrl by remember(initialRules) { mutableStateOf(initialRules.aiServerUrl) }
+    var syncToken by remember(initialRules) { mutableStateOf(initialRules.syncToken) }
+    var aiFirstMode by remember(initialRules) { mutableStateOf(initialRules.aiFirstMode) }
     var resumeText by remember(initialRules) { mutableStateOf(initialRules.resumeText) }
     var relocate by remember(initialRules) { mutableStateOf(initialRules.willingToRelocate) }
     var sponsorship by remember(initialRules) { mutableStateOf(initialRules.requiresSponsorship) }
+    val ruleScope = rememberCoroutineScope()
+    var testingAi by remember { mutableStateOf(false) }
+    var aiTestResult by remember { mutableStateOf(AgentState.aiServerStatusMsg.value) }
     var savedBanner by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize().padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // AI Brain + Web Sync Connection Card
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 border = BorderStroke(1.dp, SlateBorder),
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(10.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Auto-Fill Profile & Rules", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text("Live AI Agent & Web Sync", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SlateInk)
+                    OutlinedTextField(
+                        value = aiServerUrl,
+                        onValueChange = { aiServerUrl = it },
+                        label = { Text("Published AI Server URL") },
+                        placeholder = { Text("https://your-published-app-url") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = syncToken,
+                        onValueChange = { syncToken = it },
+                        label = { Text("Device Sync Token (from Web Preview)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            enabled = !testingAi,
+                            onClick = {
+                                val urlToTest = aiServerUrl.trim()
+                                testingAi = true
+                                ruleScope.launch {
+                                    val res = withContext(Dispatchers.IO) { AiDecisionClient.checkServerStatus(urlToTest) }
+                                    AgentState.aiServerLive.value = res.live
+                                    AgentState.aiServerStatusMsg.value = res.message
+                                    aiTestResult = res.message
+                                    testingAi = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (testingAi) "Testing..." else "Test AI Agent", fontSize = 12.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                onSave(initialRules.copy(aiServerUrl = aiServerUrl.trim(), syncToken = syncToken.trim()))
+                                onSyncNow()
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Sync Now", fontSize = 12.sp) }
+                    }
+                    Text(aiTestResult, fontSize = 11.sp, color = if (AgentState.aiServerLive.value) SuccessGreen else WarningAmber)
+                    Text("Sync: $syncStatus", fontSize = 11.sp, color = SlateMuted)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Use Gemini AI first on every screen", fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Switch(checked = aiFirstMode, onCheckedChange = { aiFirstMode = it })
+                    }
+                }
+            }
+        }
+
+        // Candidate Resume & Auto-Fill Profile Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, SlateBorder),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Resume & Profile Rules", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SlateInk)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(value = firstName, onValueChange = { firstName = it }, label = { Text("First Name") }, modifier = Modifier.weight(1f), singleLine = true)
                         OutlinedTextField(value = lastName, onValueChange = { lastName = it }, label = { Text("Last Name") }, modifier = Modifier.weight(1f), singleLine = true)
                     }
                     OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = country, onValueChange = { country = it }, label = { Text("Country") }, modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Phone (10 digits)") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Phone") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = exp, onValueChange = { exp = it }, label = { Text("Exp (yrs)") }, modifier = Modifier.weight(1f), singleLine = true)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = exp, onValueChange = { exp = it }, label = { Text("Exp (yrs)") }, modifier = Modifier.weight(1f), singleLine = true)
                         OutlinedTextField(value = notice, onValueChange = { notice = it }, label = { Text("Notice (days)") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = city, onValueChange = { city = it }, label = { Text("Location") }, modifier = Modifier.weight(1f), singleLine = true)
                     }
                     OutlinedTextField(value = company, onValueChange = { company = it }, label = { Text("Current Company") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Current Title") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
@@ -727,36 +920,24 @@ private fun RulesTab(
                         OutlinedTextField(value = currentCtc, onValueChange = { currentCtc = it }, label = { Text("Current CTC") }, modifier = Modifier.weight(1f), singleLine = true)
                         OutlinedTextField(value = expectedCtc, onValueChange = { expectedCtc = it }, label = { Text("Expected CTC") }, modifier = Modifier.weight(1f), singleLine = true)
                     }
-                    OutlinedTextField(value = city, onValueChange = { city = it }, label = { Text("Current Location") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(value = skills, onValueChange = { skills = it }, label = { Text("Skills") }, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = linkedin, onValueChange = { linkedin = it }, label = { Text("LinkedIn URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(
-                        value = aiServerUrl,
-                        onValueChange = { aiServerUrl = it },
-                        label = { Text("AI Backend URL (optional)") },
-                        placeholder = { Text("https://your-applypilot-server.example.com") },
-                        supportingText = { Text("Built-in smart Page Analyzer runs offline automatically. Optional: add a deployed ApplyPilot server for Gemini reasoning on unfamiliar custom forms.") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    OutlinedTextField(
                         value = resumeText,
                         onValueChange = { resumeText = it },
-                        label = { Text("Plain-Text Resume (for Enter manually)") },
+                        label = { Text("Full Plain-Text Resume") },
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 4,
                         maxLines = 8
                     )
-
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Willing to relocate / hybrid / onsite", fontSize = 13.sp)
+                        Text("Willing to relocate / hybrid / onsite", fontSize = 12.sp)
                         Switch(checked = relocate, onCheckedChange = { relocate = it })
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Requires visa sponsorship", fontSize = 13.sp)
+                        Text("Requires visa sponsorship", fontSize = 12.sp)
                         Switch(checked = sponsorship, onCheckedChange = { sponsorship = it })
                     }
-
                     Button(
                         onClick = {
                             onSave(
@@ -764,7 +945,6 @@ private fun RulesTab(
                                     firstName = firstName.trim(),
                                     lastName = lastName.trim(),
                                     email = email.trim(),
-                                    country = country.trim(),
                                     phone = phone.trim(),
                                     experienceYears = exp.trim(),
                                     noticePeriodDays = notice.trim(),
@@ -776,6 +956,8 @@ private fun RulesTab(
                                     skills = skills.trim(),
                                     linkedinUrl = linkedin.trim(),
                                     aiServerUrl = aiServerUrl.trim(),
+                                    syncToken = syncToken.trim(),
+                                    aiFirstMode = aiFirstMode,
                                     resumeText = resumeText.trim(),
                                     willingToRelocate = relocate,
                                     requiresSponsorship = sponsorship
@@ -784,11 +966,9 @@ private fun RulesTab(
                             savedBanner = true
                         },
                         modifier = Modifier.fillMaxWidth().height(48.dp)
-                    ) {
-                        Text("Save Rules")
-                    }
+                    ) { Text("Save Resume & Rules") }
                     if (savedBanner) {
-                        Text("Rules saved on device.", fontSize = 12.sp, color = SuccessGreen)
+                        Text("Saved on device — tap Sync Now to push to Web Preview.", fontSize = 12.sp, color = SuccessGreen)
                     }
                 }
             }

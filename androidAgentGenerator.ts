@@ -15,6 +15,7 @@ export interface AndroidAgentProfileInput {
   expectedCtc?: string;
   noticePeriodDays?: number;
   skillsText?: string;
+  resumeText?: string;
   linkedinUrl?: string;
   githubUrl?: string;
   willingToRelocate?: boolean;
@@ -22,17 +23,21 @@ export interface AndroidAgentProfileInput {
 }
 
 export interface AndroidAgentJobInput {
+  id?: string;
   company: string;
   role: string;
   platform: string;
   jobUrl: string;
   location?: string;
+  status?: string;
 }
 
 export interface AndroidAgentPayload {
   profile?: AndroidAgentProfileInput;
   jobs?: AndroidAgentJobInput[];
   appOrigin?: string;
+  aiServerUrl?: string;
+  syncToken?: string;
 }
 
 function ktString(raw: unknown): string {
@@ -69,19 +74,30 @@ const ANDROID_PROJECT_FILES = [
   'app/src/main/java/com/applypilot/agent/AppLauncher.kt',
   'app/src/main/java/com/applypilot/agent/JobSearchClient.kt',
   'app/src/main/java/com/applypilot/agent/PageAnalyzer.kt',
+  'app/src/main/java/com/applypilot/agent/QuestionBrain.kt',
   'app/src/main/java/com/applypilot/agent/AiDecisionClient.kt',
+  'app/src/main/java/com/applypilot/agent/SyncClient.kt',
   'app/src/main/java/com/applypilot/agent/ApplyAccessibilityService.kt',
   'app/src/main/java/com/applypilot/agent/MainActivity.kt',
   'README.md',
 ];
 
-function patchCandidateDefaults(agentStateKt: string, p: AndroidAgentProfileInput): string {
+function patchCandidateDefaults(
+  agentStateKt: string,
+  p: AndroidAgentProfileInput,
+  aiServerUrl?: string,
+  syncToken?: string
+): string {
   const full = (p.fullName || 'Candidate').trim();
   const parts = full.split(/\s+/).filter(Boolean);
   const firstName = parts[0] || 'Candidate';
   const lastName = parts.length > 1 ? parts.slice(1).join(' ') : '';
   const rawDigits = String(p.phone || '').replace(/[^0-9]/g, '');
   const cleanPhone = rawDigits.length > 10 && rawDigits.startsWith('91') ? rawDigits.slice(2) : rawDigits;
+  const cleanAiUrl =
+    aiServerUrl && /^https:\/\//i.test(aiServerUrl.trim()) ? aiServerUrl.trim().replace(/\/+$/, '') : '';
+  const cleanSyncToken =
+    syncToken && /^[A-Za-z0-9_-]{24,128}$/.test(syncToken.trim()) ? syncToken.trim() : '';
 
   const replacements: Array<[RegExp, string]> = [
     [/val firstName: String = "[^"]*"/, `val firstName: String = ${ktString(firstName)}`],
@@ -101,6 +117,8 @@ function patchCandidateDefaults(agentStateKt: string, p: AndroidAgentProfileInpu
     [/val skills: String = "[^"]*"/, `val skills: String = ${ktString(p.skillsText || 'React.js, Next.js, TypeScript, JavaScript')}`],
     [/val linkedinUrl: String = "[^"]*"/, `val linkedinUrl: String = ${ktString(p.linkedinUrl || '')}`],
     [/val githubUrl: String = "[^"]*"/, `val githubUrl: String = ${ktString(p.githubUrl || '')}`],
+    [/val aiServerUrl: String = "[^"]*"/, `val aiServerUrl: String = ${ktString(cleanAiUrl)}`],
+    [/val syncToken: String = "[^"]*"/, `val syncToken: String = ${ktString(cleanSyncToken)}`],
     [/val willingToRelocate: Boolean = (?:true|false)/, `val willingToRelocate: Boolean = ${p.willingToRelocate === false ? 'false' : 'true'}`],
     [/val requiresSponsorship: Boolean = (?:true|false)/, `val requiresSponsorship: Boolean = ${p.requiresSponsorship ? 'true' : 'false'}`],
   ];
@@ -112,13 +130,16 @@ function patchCandidateDefaults(agentStateKt: string, p: AndroidAgentProfileInpu
   return out;
 }
 
-function injectInitialJobs(agentStateKt: string, validJobs: Array<{ company: string; role: string; platform: string; jobUrl: string; location: string }>): string {
+function injectInitialJobs(
+  agentStateKt: string,
+  validJobs: Array<{ id?: string; company: string; role: string; platform: string; jobUrl: string; location: string; status?: string }>
+): string {
   if (validJobs.length === 0) return agentStateKt;
   const seedLines = validJobs
-    .map(
-      (j, idx) =>
-        `                JobItem("seed_${idx}", ${ktString(j.company)}, ${ktString(j.role)}, ${ktString(j.platform)}, ${ktString(j.jobUrl)}, ${ktString(j.location)}, "ApplyPilot Sync", mutableStateOf(JobStatus.APPROVED))`
-    )
+    .map((j, idx) => {
+      const st = j.status === 'applied' || j.status === 'already_applied' ? 'JobStatus.APPLIED' : 'JobStatus.APPROVED';
+      return `                JobItem(${ktString(j.id || `seed_${idx}`)}, ${ktString(j.company)}, ${ktString(j.role)}, ${ktString(j.platform)}, ${ktString(j.jobUrl)}, ${ktString(j.location)}, "ApplyPilot Sync", mutableStateOf(${st}))`;
+    })
     .join(',\n');
 
   return agentStateKt.replace(
@@ -134,15 +155,17 @@ export async function buildAndroidAgentZip(payload: AndroidAgentPayload): Promis
       const safeUrl = safeJobUrl(j.jobUrl || '');
       if (!safeUrl) return null;
       return {
+        id: j.id ? String(j.id).slice(0, 100) : undefined,
         company: String(j.company || 'Employer').slice(0, 100),
         role: String(j.role || 'Frontend Developer').slice(0, 140),
         platform: String(j.platform || 'linkedin').slice(0, 30),
         jobUrl: safeUrl.slice(0, 500),
         location: String(j.location || 'India').slice(0, 100),
+        status: j.status ? String(j.status).slice(0, 40) : 'approved',
       };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
-    .slice(0, 30);
+    .slice(0, 40);
 
   const sourceDir = path.resolve(process.cwd(), 'android-agent');
   const zip = new JSZip();
@@ -152,7 +175,7 @@ export async function buildAndroidAgentZip(payload: AndroidAgentPayload): Promis
     const absPath = path.join(sourceDir, relPath);
     let content = fs.readFileSync(absPath, 'utf8');
     if (relPath.endsWith('AgentState.kt')) {
-      content = patchCandidateDefaults(content, p);
+      content = patchCandidateDefaults(content, p, payload.aiServerUrl, payload.syncToken);
       content = injectInitialJobs(content, validJobs);
     }
     root.file(relPath, content);

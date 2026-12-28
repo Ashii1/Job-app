@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-enum class ElementKind { INPUT, BUTTON, OPTION, TEXT }
+enum class ElementKind { INPUT, BUTTON, OPTION, DROPDOWN, TEXT }
 
 enum class PageType {
     LOADING,
@@ -30,7 +30,8 @@ data class PageElement(
     val bounds: Rect,
     val node: AccessibilityNodeInfo,
     val clickableTarget: AccessibilityNodeInfo?,
-    val errorMessage: String = ""
+    val errorMessage: String = "",
+    val questionContext: String = ""
 )
 
 data class PageSnapshot(
@@ -40,6 +41,7 @@ data class PageSnapshot(
     val inputs: List<PageElement>,
     val buttons: List<PageElement>,
     val options: List<PageElement>,
+    val dropdowns: List<PageElement> = emptyList(),
     val headings: List<String>,
     val errorMessages: List<String> = emptyList(),
     val screenHash: String
@@ -58,12 +60,15 @@ data class PageSnapshot(
 
     fun toSafeJson(): JSONObject {
         val elsArr = JSONArray()
-        (inputs.take(20) + buttons.take(20) + options.take(10)).forEach { el ->
+        (inputs.take(20) + dropdowns.take(12) + options.take(12) + buttons.take(20)).forEach { el ->
             elsArr.put(
                 JSONObject().apply {
                     put("id", el.id)
                     put("kind", el.kind.name.lowercase(Locale.getDefault()))
                     put("label", el.label.take(120))
+                    if (el.questionContext.isNotBlank() && el.questionContext != el.label) {
+                        put("question", el.questionContext.take(160))
+                    }
                     if (el.currentValue.isNotBlank()) put("value", el.currentValue.take(80))
                     if (el.errorMessage.isNotBlank()) put("error", el.errorMessage.take(100))
                     if (el.checked) put("checked", true)
@@ -167,37 +172,71 @@ object PageAnalyzer {
                     }
                 }
 
-                // Treat ANY node with short visible text OR clickable button role as a potential action target
-                // (even when the text lives on a non-clickable TextView inside a clickable container!).
-                val isBtnClass = cls.contains("Button") || cls.contains("ImageButton")
-                val hasClickAction = node.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
-                val candidateLabel = ownText.ifBlank { ownDesc }.ifBlank {
-                    if (node.isClickable || hasClickAction || isBtnClass) collectDescendantText(node) else ""
+                // Detect native Spinner / custom "Select an option" dropdown triggers (LinkedIn, Naukri, Greenhouse, Lever).
+                val isSpinnerClass = cls == "android.widget.Spinner" || cls.endsWith("Spinner")
+                val dropdownLabel = combinedText.ifBlank {
+                    if (isSpinnerClass) collectDescendantText(node) else ""
                 }.trim()
+                val looksLikeUnselectedDropdown = isSpinnerClass || isDropdownPlaceholder(dropdownLabel)
 
-                if (hasArea && candidateLabel.length in 2..70) {
+                if (hasArea && looksLikeUnselectedDropdown) {
                     val clickableAncestor = findClickableAncestor(node)
-                    val isKnownActionText = isActionKeyword(candidateLabel)
-                    if (node.isClickable || hasClickAction || isBtnClass || clickableAncestor != null || isKnownActionText) {
-                        val duplicate = elements.any {
-                            it.kind == ElementKind.BUTTON &&
-                                it.label.equals(candidateLabel, ignoreCase = true) &&
-                                rectsOverlapStrongly(it.bounds, rect)
-                        }
-                        if (!duplicate) {
-                            elements.add(
-                                PageElement(
-                                    id = nextId++,
-                                    kind = ElementKind.BUTTON,
-                                    label = candidateLabel,
-                                    currentValue = "",
-                                    checked = node.isChecked,
-                                    viewId = viewId,
-                                    bounds = rect,
-                                    node = node,
-                                    clickableTarget = clickableAncestor ?: node
-                                )
+                    val dupDrop = elements.any {
+                        it.kind == ElementKind.DROPDOWN && rectsOverlapStrongly(it.bounds, rect)
+                    }
+                    if (!dupDrop) {
+                        elements.add(
+                            PageElement(
+                                id = nextId++,
+                                kind = ElementKind.DROPDOWN,
+                                label = dropdownLabel.ifBlank { "Select an option" }.take(80),
+                                currentValue = dropdownLabel.take(80),
+                                checked = false,
+                                viewId = viewId,
+                                bounds = rect,
+                                node = node,
+                                clickableTarget = clickableAncestor ?: node
                             )
+                        )
+                    }
+                } else {
+                    // Treat ANY node with short visible text OR clickable button role as a potential action target
+                    // (even when the text lives on a non-clickable TextView inside a clickable container!).
+                    val isBtnClass = cls.contains("Button") || cls.contains("ImageButton")
+                    val hasClickAction = node.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+                    val candidateLabel = ownText.ifBlank { ownDesc }.ifBlank {
+                        if (node.isClickable || hasClickAction || isBtnClass) collectDescendantText(node) else ""
+                    }.trim()
+
+                    if (hasArea && candidateLabel.length in 2..70) {
+                        val clickableAncestor = findClickableAncestor(node)
+                        val isKnownActionText = isActionKeyword(candidateLabel)
+                        val parentCls = node.parent?.className?.toString().orEmpty()
+                        val isListRowItem = cls == "android.widget.CheckedTextView" ||
+                            parentCls.contains("ListView") ||
+                            parentCls.contains("RecyclerView") ||
+                            parentCls.contains("DropDownListView")
+                        if (node.isClickable || hasClickAction || isBtnClass || clickableAncestor != null || isKnownActionText || isListRowItem) {
+                            val duplicate = elements.any {
+                                it.kind == ElementKind.BUTTON &&
+                                    it.label.equals(candidateLabel, ignoreCase = true) &&
+                                    rectsOverlapStrongly(it.bounds, rect)
+                            }
+                            if (!duplicate) {
+                                elements.add(
+                                    PageElement(
+                                        id = nextId++,
+                                        kind = ElementKind.BUTTON,
+                                        label = candidateLabel,
+                                        currentValue = "",
+                                        checked = node.isChecked,
+                                        viewId = viewId,
+                                        bounds = rect,
+                                        node = node,
+                                        clickableTarget = clickableAncestor ?: node
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -211,33 +250,54 @@ object PageAnalyzer {
 
         walk(root, 0)
 
-        // Spatial label & inline validation error enrichment for INPUTs:
-        // picks the nearest label above/left AND any red error text directly below the input.
+        // Spatial label, question context, & inline validation error enrichment:
+        // - INPUTs get nearest label above/left AND any red error text directly below.
+        // - OPTIONs (RadioButton/CheckBox/Switch) get their exact nearest question above
+        //   so multiple Yes/No questions on one screen are NEVER mixed together!
         val inputRects = elements.filter { it.kind == ElementKind.INPUT }.map { it.bounds }
         val errorNodes = rawTextNodes.filter { (txt, _) -> isValidationErrorText(txt) }
         val enriched = elements.map { el ->
-            if (el.kind != ElementKind.INPUT) return@map el
-            val spatial = findSpatialLabelForInput(el.bounds, rawTextNodes, inputRects)
-            val errMsg = findSpatialErrorForInput(el.bounds, errorNodes)
-            val nextLabel = when {
-                el.label.isBlank() && spatial.isNotBlank() -> spatial
-                spatial.isNotBlank() && el.label.length < 4 -> "${el.label} $spatial".trim()
-                else -> el.label
+            when (el.kind) {
+                ElementKind.INPUT -> {
+                    val spatial = findSpatialLabelForInput(el.bounds, rawTextNodes, inputRects)
+                    val errMsg = findSpatialErrorForInput(el.bounds, errorNodes)
+                    val nextLabel = when {
+                        el.label.isBlank() && spatial.isNotBlank() -> spatial
+                        spatial.isNotBlank() && el.label.length < 4 -> "${el.label} $spatial".trim()
+                        else -> el.label
+                    }
+                    el.copy(label = nextLabel, errorMessage = errMsg, questionContext = nextLabel)
+                }
+                ElementKind.OPTION -> {
+                    val qCtx = findQuestionAboveOption(el.bounds, rawTextNodes)
+                    el.copy(questionContext = qCtx)
+                }
+                ElementKind.DROPDOWN -> {
+                    val qCtx = findQuestionAboveOption(el.bounds, rawTextNodes)
+                    val errMsg = findSpatialErrorForInput(el.bounds, errorNodes)
+                    el.copy(
+                        questionContext = qCtx,
+                        errorMessage = errMsg,
+                        label = qCtx.ifBlank { el.label }
+                    )
+                }
+                else -> el
             }
-            el.copy(label = nextLabel, errorMessage = errMsg)
         }
 
         val inputs = enriched.filter { it.kind == ElementKind.INPUT }
         val buttons = enriched.filter { it.kind == ElementKind.BUTTON }
         val options = enriched.filter { it.kind == ElementKind.OPTION }
+        val dropdowns = enriched.filter { it.kind == ElementKind.DROPDOWN }
         val allTextLow = rawTextNodes.joinToString(" | ") { it.first }.lowercase(Locale.getDefault())
         val buttonLabelsLow = buttons.map { it.label.lowercase(Locale.getDefault()) }
         val errorMessages = errorNodes.map { it.first }.distinct()
 
-        val pageType = classifyPage(hasPassword, allTextLow, buttonLabelsLow, inputs.size, visited)
+        val pageType = classifyPage(hasPassword, allTextLow, buttonLabelsLow, inputs.size + dropdowns.size, visited)
         val screenHash = (
             allTextLow.take(400) + "|" +
                 buttonLabelsLow.take(12).joinToString(",") + "|" +
+                dropdowns.joinToString(",") { "${it.label}:${it.currentValue.take(12)}:${it.errorMessage.take(10)}" } + "|" +
                 inputs.joinToString(",") { "${it.label}:${it.currentValue.take(12)}:${it.errorMessage.take(12)}" }
             ).hashCode().toString()
 
@@ -248,10 +308,26 @@ object PageAnalyzer {
             inputs = inputs,
             buttons = buttons,
             options = options,
+            dropdowns = dropdowns,
             headings = headings,
             errorMessages = errorMessages,
             screenHash = screenHash
         )
+    }
+
+    fun isDropdownPlaceholder(labelRaw: String): Boolean {
+        val l = labelRaw.trim().lowercase(Locale.getDefault())
+        return l == "select an option" ||
+            l == "select option" ||
+            l == "select..." ||
+            l == "select" ||
+            l == "choose an option" ||
+            l == "choose..." ||
+            l == "please select" ||
+            l == "tap to select" ||
+            l == "pick an option" ||
+            l == "select one" ||
+            l == "none selected"
     }
 
     private fun classifyPage(
@@ -432,6 +508,32 @@ object PageAnalyzer {
             l.contains("make a selection") ||
             l.contains("please answer") ||
             l.contains("please select an option")
+    }
+
+    private fun findQuestionAboveOption(
+        optionRect: Rect,
+        textNodes: List<Pair<String, Rect>>
+    ): String {
+        var bestQuestion = ""
+        var bestGap = Int.MAX_VALUE
+        for ((txt, tr) in textNodes) {
+            val cleaned = txt.trim()
+            val low = cleaned.lowercase(Locale.getDefault())
+            // Skip tiny option labels ("Yes", "No", "Male", etc.) and validation errors.
+            if (cleaned.length < 10 || isValidationErrorText(cleaned)) continue
+            if (low == "additional questions" || low.matches(Regex("""\d+\s*/\s*\d+\s*pages?"""))) continue
+            val gapAbove = optionRect.top - tr.bottom
+            if (gapAbove in -8..520) {
+                val isStrongQuestion = cleaned.contains("?") || cleaned.endsWith("*") || cleaned.length >= 20
+                val penalty = if (isStrongQuestion) 0 else 250
+                val score = gapAbove + penalty
+                if (score < bestGap) {
+                    bestGap = score
+                    bestQuestion = cleaned
+                }
+            }
+        }
+        return bestQuestion
     }
 
     private fun findSpatialErrorForInput(

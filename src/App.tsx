@@ -32,9 +32,9 @@ import type {
 } from './types';
 
 const VIEW_TITLES: Record<NavView, string> = {
-  agent: 'Mobile Agent',
-  jobs: 'Applied Jobs',
-  profile: 'Resume & Rules',
+  agent: 'Agent',
+  jobs: 'Applied',
+  profile: 'Resume',
 };
 
 function WorkspaceApp() {
@@ -222,15 +222,15 @@ function WorkspaceApp() {
     icon: typeof Bot;
     count?: number;
   }> = [
-    { id: 'agent', label: 'Mobile Agent', shortLabel: 'Apply', icon: Bot },
+    { id: 'agent', label: 'Agent', shortLabel: 'Agent', icon: Bot },
     {
       id: 'jobs',
-      label: 'Applied Jobs',
+      label: 'Applied',
       shortLabel: 'Applied',
       icon: CheckCircle2,
       count: submittedCount,
     },
-    { id: 'profile', label: 'Resume & Rules', shortLabel: 'Resume', icon: FileText },
+    { id: 'profile', label: 'Resume', shortLabel: 'Resume', icon: FileText },
   ];
 
   return (

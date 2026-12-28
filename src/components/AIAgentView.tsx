@@ -2,17 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
   FileText,
   Play,
   RefreshCw,
-  ShieldAlert,
   Smartphone,
   Sparkles,
   Square,
-  X,
 } from 'lucide-react';
 import {
   buildAutoFilledFields,
@@ -51,14 +51,40 @@ interface LiveFetchedJob {
   jobDescription?: string;
 }
 
-interface WorkerDiscoveredJob {
+interface AgentTraceItem {
   id: string;
-  company: string;
-  role: string;
-  platform: JobPlatform;
-  applyMode?: 'easy_apply' | 'company_website';
-  jobUrl: string;
-  location?: string;
+  ts: string;
+  phase:
+    | 'OBSERVE'
+    | 'THINK'
+    | 'FILL'
+    | 'DROPDOWN'
+    | 'FIX'
+    | 'CLICK'
+    | 'VERIFY'
+    | 'PAUSED'
+    | 'DONE'
+    | 'BLOCKED';
+  target: string;
+  value: string;
+  reason: string;
+  source: 'gemini' | 'phone' | 'worker' | 'local';
+  jobCompany?: string;
+}
+
+interface PlannedAnswer {
+  field: string;
+  value: string;
+  reasoning: string;
+}
+
+interface JobPlanResult {
+  atsLabel: string;
+  blocker: string;
+  summary: string;
+  answers: PlannedAnswer[];
+  coverLetter: string;
+  aiModel: string;
 }
 
 interface WorkerReceipt {
@@ -75,36 +101,13 @@ interface WorkerReceipt {
 interface WorkerStatus {
   online: boolean;
   paired: boolean;
-  state?: string;
   busy?: boolean;
-  autoSubmit?: boolean;
   message?: string;
-  currentIndex?: number;
-  total?: number;
   appliedCount?: number;
   skippedCount?: number;
-  discoveredCount?: number;
-  currentApp?: {
-    id: string;
-    company: string;
-    role: string;
-    platform: JobPlatform;
-    jobUrl: string;
-  } | null;
-  lastStep?: number;
-  filledCount?: number;
-  screenshotDataUrl?: string;
-  discoveredJobs?: WorkerDiscoveredJob[];
   receipts?: WorkerReceipt[];
   logs?: string[];
-}
-
-interface InspectResult {
-  portal: string;
-  httpStatus: number;
-  canSubmitFromServer: boolean;
-  blocker: string;
-  summary: string;
+  screenshotDataUrl?: string;
 }
 
 interface AIAgentViewProps {
@@ -117,6 +120,21 @@ interface AIAgentViewProps {
   onRefresh: () => Promise<void>;
   onOpenProfile: () => void;
   onOpenJobs: () => void;
+}
+
+function getOrCreateSyncToken(userId: string): string {
+  const key = `applypilot_sync_token_${userId}`;
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing && /^[A-Za-z0-9_-]{24,128}$/.test(existing)) return existing;
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(key, token);
+    return token;
+  } catch {
+    return `${userId.replace(/[^A-Za-z0-9]/g, '').slice(0, 12)}applypilot2026sync0000`;
+  }
 }
 
 function normalizeWorkerUrl(raw: string): string | null {
@@ -154,6 +172,13 @@ const PORTAL_OPTIONS: Array<{ id: JobPlatform; label: string }> = [
   { id: 'company', label: 'Company Sites' },
 ];
 
+function phaseStyle(phase: AgentTraceItem['phase']): string {
+  if (phase === 'DONE' || phase === 'VERIFY') return 'text-[#15803D]';
+  if (phase === 'PAUSED' || phase === 'FIX') return 'text-[#B45309]';
+  if (phase === 'BLOCKED') return 'text-[#B91C1C]';
+  return 'text-[#1D4ED8]';
+}
+
 export function AIAgentView({
   userId,
   profile,
@@ -177,6 +202,16 @@ export function AIAgentView({
   ]);
   const [autoSubmit, setAutoSubmit] = useState(true);
 
+  const [syncToken] = useState<string>(() => getOrCreateSyncToken(userId));
+  const [aiReady, setAiReady] = useState<boolean | null>(null);
+  const [syncStatus, setSyncStatus] = useState('Connecting sync...');
+  const [trace, setTrace] = useState<AgentTraceItem[]>([]);
+  const [jobPlans, setJobPlans] = useState<Record<string, JobPlanResult>>({});
+  const [planningJobId, setPlanningJobId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [showDevices, setShowDevices] = useState(false);
+  const [showDesktopWorker, setShowDesktopWorker] = useState(false);
   const [workerUrl, setWorkerUrl] = useState<string>(() => {
     try {
       return localStorage.getItem('applypilot_worker_url') || DEFAULT_WORKER_URL;
@@ -186,30 +221,16 @@ export function AIAgentView({
   });
   const [workerUrlInput, setWorkerUrlInput] = useState(workerUrl);
   const [tokenInput, setTokenInput] = useState(agentToken);
-  const [showWorkerSetup, setShowWorkerSetup] = useState(false);
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
 
   const [busyAction, setBusyAction] = useState(false);
-  const [downloading, setDownloading] = useState(false);
+  const [downloadingWorker, setDownloadingWorker] = useState(false);
   const [downloadingAndroid, setDownloadingAndroid] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
-  const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
 
-  // Real portal blocker inspection results keyed by job ID
-  const [inspectingId, setInspectingId] = useState<string | null>(null);
-  const [inspectResults, setInspectResults] = useState<Record<string, InspectResult>>({});
-
-  // Compact manual assist modal (only when user explicitly chooses Manual Open)
-  const [manualJob, setManualJob] = useState<JobApplication | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [questionInput, setQuestionInput] = useState('');
-  const [questionAnswer, setQuestionAnswer] = useState('');
-  const [answeringQuestion, setAnsweringQuestion] = useState(false);
-  const [markingId, setMarkingId] = useState<string | null>(null);
-
-  const syncedDiscoveredUrls = useRef<Set<string>>(new Set());
-  const syncedReceiptKeys = useRef<Set<string>>(new Set());
   const syncingRef = useRef(false);
+  const syncedAppliedUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setTokenInput(agentToken);
@@ -223,36 +244,198 @@ export function AIAgentView({
     return map;
   }, [applications]);
 
-  const readyQueue = useMemo(() => {
-    return applications.filter(
-      (a) =>
-        ['approved', 'pending_approval', 'changes_requested', 'draft'].includes(
-          a.status
-        ) && isSafeHttpUrl(a.jobUrl)
-    );
-  }, [applications]);
+  const queuedJobs = useMemo(
+    () =>
+      applications.filter(
+        (a) =>
+          ['approved', 'pending_approval', 'changes_requested', 'draft'].includes(a.status) &&
+          isSafeHttpUrl(a.jobUrl)
+      ),
+    [applications]
+  );
 
-  const submittedCount = useMemo(() => {
-    return applications.filter((a) =>
-      ['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(
-        a.status
-      )
-    ).length;
-  }, [applications]);
+  const appliedCount = useMemo(
+    () =>
+      applications.filter((a) =>
+        ['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(a.status)
+      ).length,
+    [applications]
+  );
+
+  const buildProfilePayload = useCallback(
+    () =>
+      profile
+        ? {
+            fullName: profile.fullName,
+            email: profile.email,
+            phone: profile.phone,
+            currentLocation: profile.currentLocation,
+            preferredLocations: profile.preferredLocations,
+            totalExperienceYears: profile.totalExperienceYears,
+            currentCompany: profile.currentCompany,
+            currentTitle: profile.currentTitle,
+            currentCtc: profile.currentCtc,
+            expectedCtc: profile.expectedCtc,
+            noticePeriodDays: profile.noticePeriodDays,
+            highestDegree: profile.highestDegree,
+            university: profile.university,
+            graduationYear: profile.graduationYear,
+            skillsText: profile.skillsText,
+            resumeText: profile.resumeText,
+            linkedinUrl: profile.linkedinUrl,
+            githubUrl: profile.githubUrl,
+            willingToRelocate: profile.willingToRelocate,
+            requiresSponsorship: profile.requiresSponsorship,
+          }
+        : {},
+    [profile]
+  );
+
+  // Check Gemini live brain status once on mount
+  useEffect(() => {
+    fetch('/api/agent/status')
+      .then((r) => r.json())
+      .then((d) => setAiReady(Boolean(d.aiReady)))
+      .catch(() => setAiReady(false));
+  }, []);
+
+  // Bidirectional sync with /api/agent/sync so Web Preview & Android APK share exact same data + live trace
+  const syncWithServer = useCallback(
+    async (extraTrace: AgentTraceItem[] = []) => {
+      if (syncingRef.current || !syncToken) return;
+      syncingRef.current = true;
+      try {
+        const res = await fetch('/api/agent/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${syncToken}`,
+          },
+          body: JSON.stringify({
+            origin: 'web',
+            keywords,
+            locationFilter,
+            profile: buildProfilePayload(),
+            jobs: applications.slice(0, 80).map((a) => ({
+              id: a.id,
+              company: a.company,
+              role: a.role,
+              platform: a.platform,
+              jobUrl: a.jobUrl,
+              location: a.location || 'India',
+              status: ['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(
+                a.status
+              )
+                ? 'applied'
+                : 'approved',
+              source: 'ApplyPilot',
+            })),
+            trace: extraTrace.slice(0, 30),
+          }),
+        });
+        if (!res.ok) {
+          setSyncStatus('Sync offline');
+          return;
+        }
+        const data = (await res.json()) as {
+          jobs?: Array<{ jobUrl: string; status: string }>;
+          trace?: AgentTraceItem[];
+        };
+        if (Array.isArray(data.trace)) {
+          setTrace(data.trace.slice(0, 40));
+        }
+
+        // Reflect jobs applied on the Android Phone Agent directly back into Firestore!
+        let pulledApplied = false;
+        for (const rj of Array.isArray(data.jobs) ? data.jobs : []) {
+          const urlKey = (rj.jobUrl || '').trim().toLowerCase();
+          if (
+            (rj.status === 'applied' || rj.status === 'already_applied') &&
+            urlKey &&
+            !syncedAppliedUrlsRef.current.has(urlKey)
+          ) {
+            const match = knownAppsByUrl.get(urlKey);
+            if (
+              match &&
+              !['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(
+                match.status
+              )
+            ) {
+              syncedAppliedUrlsRef.current.add(urlKey);
+              await markApplicationSubmitted(
+                userId,
+                match.id,
+                `APK-${Date.now().toString().slice(-6)}`,
+                'Submitted automatically by ApplyPilot Android Agent.'
+              );
+              pulledApplied = true;
+            }
+          }
+        }
+        if (pulledApplied) await onRefresh();
+
+        const nowLabel = new Date().toLocaleTimeString('en-IN', {
+          hour12: false,
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        setSyncStatus(`Synced ${nowLabel}`);
+      } catch {
+        setSyncStatus('Sync offline');
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [applications, buildProfilePayload, keywords, knownAppsByUrl, locationFilter, onRefresh, syncToken, userId]
+  );
+
+  useEffect(() => {
+    void syncWithServer();
+    const t = window.setInterval(() => {
+      void syncWithServer();
+    }, 6000);
+    return () => window.clearInterval(t);
+  }, [syncWithServer]);
+
+  const pollWorker = useCallback(
+    async (overrideUrl?: string, overrideToken?: string) => {
+      const target = normalizeWorkerUrl(overrideUrl ?? workerUrl);
+      const tok = (overrideToken ?? agentToken).trim();
+      if (!target) {
+        setWorkerStatus(null);
+        return null;
+      }
+      try {
+        const headers: Record<string, string> = {};
+        if (tok) headers.Authorization = `Bearer ${tok}`;
+        const res = await fetch(`${target}/status`, {
+          headers,
+          signal: AbortSignal.timeout(2200),
+        });
+        if (!res.ok) {
+          setWorkerStatus(null);
+          return null;
+        }
+        const data = (await res.json()) as WorkerStatus;
+        setWorkerStatus(data);
+        return data;
+      } catch {
+        setWorkerStatus(null);
+        return null;
+      }
+    },
+    [agentToken, workerUrl]
+  );
+
+  useEffect(() => {
+    void pollWorker();
+    const timer = window.setInterval(() => void pollWorker(), workerStatus?.busy ? 2000 : 8000);
+    return () => window.clearInterval(timer);
+  }, [pollWorker, workerStatus?.busy]);
 
   const createReadyJob = useCallback(
-    async (job: {
-      company: string;
-      role: string;
-      platform: JobPlatform;
-      applyMode?: 'easy_apply' | 'company_website';
-      atsProvider?: string;
-      jobUrl: string;
-      location?: string;
-      workplaceType?: WorkplaceType;
-      salaryRange?: string;
-      jobDescription?: string;
-    }): Promise<JobApplication> => {
+    async (job: LiveFetchedJob): Promise<JobApplication> => {
       const detected = detectPlatformFromUrl(job.jobUrl);
       const platform = job.platform || detected.platform;
       const applyMode = job.applyMode || detected.applyMode;
@@ -282,7 +465,7 @@ export function AIAgentView({
         newId,
         filledFields,
         coverLetter,
-        'Queued for Autonomous Browser Agent (not applied yet)'
+        'Queued for Autonomous AI Agent'
       );
 
       return {
@@ -306,235 +489,56 @@ export function AIAgentView({
         completedFieldsCount: filledFields.filter((f) => f.value.trim()).length,
       };
     },
-    [userId, profile, qaBank]
+    [profile, qaBank, userId]
   );
 
-  const syncWorkerToFirestore = useCallback(
-    async (status: WorkerStatus) => {
-      if (syncingRef.current) return;
-      syncingRef.current = true;
-      let changed = false;
-
+  const runGeminiPlanOnJob = useCallback(
+    async (job: JobApplication): Promise<AgentTraceItem[]> => {
+      setPlanningJobId(job.id);
       try {
-        const urlMap = new Map<string, JobApplication>(knownAppsByUrl);
-        for (const dj of Array.isArray(status.discoveredJobs) ? status.discoveredJobs : []) {
-          const cleanUrl = (dj.jobUrl || '').trim();
-          const key = cleanUrl.toLowerCase();
-          if (!key || !isSafeHttpUrl(cleanUrl)) continue;
-          if (urlMap.has(key) || syncedDiscoveredUrls.current.has(key)) continue;
-
-          syncedDiscoveredUrls.current.add(key);
-          try {
-            const created = await createReadyJob({
-              company: dj.company,
-              role: dj.role,
-              platform: dj.platform,
-              applyMode: dj.applyMode || 'easy_apply',
-              jobUrl: cleanUrl,
-              location: dj.location || 'South India',
-            });
-            urlMap.set(key, created);
-            changed = true;
-          } catch {
-            syncedDiscoveredUrls.current.delete(key);
-          }
-        }
-
-        for (const r of Array.isArray(status.receipts) ? status.receipts : []) {
-          const receiptKey = `${r.applicationId}|${(r.jobUrl || '').toLowerCase()}`;
-          if (syncedReceiptKeys.current.has(receiptKey)) continue;
-
-          let match =
-            applications.find((a) => a.id === r.applicationId) ||
-            (r.jobUrl ? urlMap.get(r.jobUrl.trim().toLowerCase()) : undefined);
-
-          if (!match && r.jobUrl && isSafeHttpUrl(r.jobUrl)) {
-            match = await createReadyJob({
-              company: r.company,
-              role: r.role,
-              platform: r.platform,
-              applyMode: 'easy_apply',
-              jobUrl: r.jobUrl,
-              location: r.location || '',
-            });
-            changed = true;
-          }
-
-          if (match && match.status === 'approved') {
-            syncedReceiptKeys.current.add(receiptKey);
-            await markApplicationSubmitted(
-              userId,
-              match.id,
-              r.confirmationRef || '',
-              'Submitted automatically by Playwright Browser Worker.'
-            );
-            changed = true;
-          } else if (
-            match &&
-            ['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(
-              match.status
-            )
-          ) {
-            syncedReceiptKeys.current.add(receiptKey);
-          }
-        }
-
-        if (changed) await onRefresh();
-      } finally {
-        syncingRef.current = false;
-      }
-    },
-    [applications, createReadyJob, knownAppsByUrl, onRefresh, userId]
-  );
-
-  const pollWorker = useCallback(
-    async (overrideUrl?: string, overrideToken?: string) => {
-      const target = normalizeWorkerUrl(overrideUrl ?? workerUrl);
-      const tok = (overrideToken ?? agentToken).trim();
-      if (!target) {
-        setWorkerStatus(null);
-        return null;
-      }
-      try {
-        const headers: Record<string, string> = {};
-        if (tok) headers.Authorization = `Bearer ${tok}`;
-        const res = await fetch(`${target}/status`, {
-          headers,
-          signal: AbortSignal.timeout(2500),
+        const res = await fetch('/api/agent/plan-application', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobUrl: job.jobUrl,
+            company: job.company,
+            role: job.role,
+            platform: job.platform,
+            jobDescription: job.jobDescription || '',
+            profile: buildProfilePayload(),
+            qaBank: qaBank.slice(0, 20).map((q) => ({ question: q.question, answer: q.answer })),
+          }),
         });
+        const data = await res.json();
         if (!res.ok) {
-          setWorkerStatus(null);
-          return null;
+          throw new Error(data.error || 'AI Agent planning failed.');
         }
-        const data = (await res.json()) as WorkerStatus;
-        setWorkerStatus(data);
-        if (data.paired) {
-          void syncWorkerToFirestore(data);
+        const plan: JobPlanResult = {
+          atsLabel: data.atsLabel || PLATFORM_LABELS[job.platform],
+          blocker: data.blocker || 'none',
+          summary: data.summary || '',
+          answers: Array.isArray(data.answers) ? data.answers : [],
+          coverLetter: data.coverLetter || '',
+          aiModel: data.aiModel || 'gemini-helium',
+        };
+        setJobPlans((prev) => ({ ...prev, [job.id]: plan }));
+        const newSteps: AgentTraceItem[] = Array.isArray(data.trace) ? data.trace : [];
+        if (newSteps.length > 0) {
+          setTrace((prev) => [...newSteps.slice().reverse(), ...prev].slice(0, 40));
+          await syncWithServer(newSteps);
         }
-        return data;
-      } catch {
-        setWorkerStatus(null);
-        return null;
+        return newSteps;
+      } finally {
+        setPlanningJobId((prev) => (prev === job.id ? null : prev));
       }
     },
-    [workerUrl, agentToken, syncWorkerToFirestore]
+    [buildProfilePayload, qaBank, syncWithServer]
   );
 
-  useEffect(() => {
-    void pollWorker();
-    const intervalMs = workerStatus?.busy ? 1500 : 5000;
-    const timer = window.setInterval(() => {
-      void pollWorker();
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [pollWorker, workerStatus?.busy]);
-
-  const togglePortal = (portalId: JobPlatform) => {
-    setPortals((prev) => {
-      if (prev.includes(portalId)) {
-        return prev.length > 1 ? prev.filter((p) => p !== portalId) : prev;
-      }
-      return [...prev, portalId];
-    });
-  };
-
-  const buildProfilePayload = () =>
-    profile
-      ? {
-          fullName: profile.fullName,
-          email: profile.email,
-          phone: profile.phone,
-          currentLocation: profile.currentLocation,
-          preferredLocations: profile.preferredLocations,
-          totalExperienceYears: profile.totalExperienceYears,
-          currentCompany: profile.currentCompany,
-          currentTitle: profile.currentTitle,
-          currentCtc: profile.currentCtc,
-          expectedCtc: profile.expectedCtc,
-          noticePeriodDays: profile.noticePeriodDays,
-          highestDegree: profile.highestDegree,
-          university: profile.university,
-          graduationYear: profile.graduationYear,
-          skillsText: profile.skillsText,
-          linkedinUrl: profile.linkedinUrl,
-          githubUrl: profile.githubUrl,
-          willingToRelocate: profile.willingToRelocate,
-          requiresSponsorship: profile.requiresSponsorship,
-        }
-      : {};
-
-  const dispatchJobsToWorker = async (jobsToRun: JobApplication[], autoDiscover: boolean) => {
-    const target = normalizeWorkerUrl(workerUrl);
-    if (!target || !agentToken) {
-      throw new Error('Browser Worker is not connected.');
-    }
-
-    const res = await fetch(`${target}/jobs/run`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${agentToken}`,
-      },
-      body: JSON.stringify({
-        applications: jobsToRun.map((a) => ({
-          id: a.id,
-          company: a.company,
-          role: a.role,
-          platform: a.platform,
-          applyMode: a.applyMode,
-          jobUrl: a.jobUrl,
-          location: a.location,
-          status: 'approved',
-          filledFields:
-            a.filledFields?.length > 0
-              ? a.filledFields
-              : buildAutoFilledFields(a.platform, a.applyMode, profile, qaBank, []),
-        })),
-        resumeFileName: profile?.resumeFileName || ATTACHED_RESUME_FILENAME,
-        portals: portals.filter((p) => p !== 'company'),
-        autoDiscover,
-        autoSubmit,
-        maxPerPortal: 5,
-        profile: buildProfilePayload(),
-        qaBank: qaBank.slice(0, 60).map((q) => ({
-          question: q.question,
-          keywords: q.keywords,
-          answer: q.answer,
-        })),
-      }),
-    });
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || 'Could not start Browser Worker.');
-    }
-    void pollWorker();
-  };
-
-  const inspectSingleJob = async (job: JobApplication): Promise<InspectResult | null> => {
-    setInspectingId(job.id);
-    try {
-      const res = await fetch('/api/agent/inspect-url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobUrl: job.jobUrl }),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as InspectResult;
-      setInspectResults((prev) => ({ ...prev, [job.id]: data }));
-      return data;
-    } catch {
-      return null;
-    } finally {
-      setInspectingId((prev) => (prev === job.id ? null : prev));
-    }
-  };
-
-  const handlePrimaryAction = async () => {
+  const handleFetchAndRunAgent = async () => {
     setBusyAction(true);
     setErrorMessage('');
-    setStatusMessage('Fetching live jobs across selected portals...');
-
+    setStatusMessage('Fetching live jobs and launching Gemini AI Agent...');
     try {
       const fetchRes = await fetch('/api/jobs/fetch-live', {
         method: 'POST',
@@ -543,166 +547,80 @@ export function AIAgentView({
           keywords,
           locationFilter,
           includeFintechBoards: portals.includes('company'),
-          limit: 40,
+          limit: 30,
         }),
       });
-
-      let fetchedJobs: LiveFetchedJob[] = [];
+      let fetched: LiveFetchedJob[] = [];
       if (fetchRes.ok) {
-        const fetchData = await fetchRes.json();
-        fetchedJobs = (Array.isArray(fetchData.jobs) ? fetchData.jobs : []).filter(
+        const d = await fetchRes.json();
+        fetched = (Array.isArray(d.jobs) ? d.jobs : []).filter(
           (j: LiveFetchedJob) => portals.includes(j.platform) && isSafeHttpUrl(j.jobUrl)
         );
       }
-
-      const newlyAdded: JobApplication[] = [];
       const seen = new Set(Array.from(knownAppsByUrl.keys()));
-
-      for (const job of fetchedJobs.slice(0, 20)) {
-        const key = job.jobUrl.trim().toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const created = await createReadyJob(job);
-        newlyAdded.push(created);
+      const newlyAdded: JobApplication[] = [];
+      for (const j of fetched.slice(0, 12)) {
+        const k = j.jobUrl.trim().toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        newlyAdded.push(await createReadyJob(j));
       }
-
       if (newlyAdded.length > 0) await onRefresh();
 
-      const combinedQueue = [...newlyAdded, ...readyQueue].filter((item, idx, arr) => {
-        const k = item.jobUrl.trim().toLowerCase();
-        return k && arr.findIndex((x) => x.jobUrl.trim().toLowerCase() === k) === idx;
-      });
-
-      const latest = await pollWorker();
-      if (latest?.online && latest?.paired && agentToken) {
-        await dispatchJobsToWorker(combinedQueue, true);
+      const targetJob = newlyAdded[0] || queuedJobs[0];
+      if (targetJob) {
+        await runGeminiPlanOnJob(targetJob);
         setStatusMessage(
-          `Autonomous Browser Worker started! Scanning Naukri, LinkedIn & Indeed, answering chatbot/screening questions, uploading your PDF, and auto-submitting ${combinedQueue.length} queued job(s) plus fresh portal listings.`
+          `AI Agent analyzed ${targetJob.company} (${targetJob.role}), prepared resume-grounded answers & cover letter, and synced ${newlyAdded.length} new job(s) to your Android Phone Agent.`
         );
       } else {
-        // Honest check on first job so user immediately sees why a browser worker is required
-        const sample = combinedQueue[0];
-        if (sample) {
-          const check = await inspectSingleJob(sample);
-          setShowWorkerSetup(true);
-          setStatusMessage(
-            check
-              ? `Fetched ${newlyAdded.length} new job(s) into Ready to Apply (0 submitted). Live check on ${sample.company}: ${check.summary}`
-              : `Fetched ${newlyAdded.length} new job(s) into Ready to Apply (0 submitted). Connect a signed-in Browser Worker below to actually auto-apply.`
-          );
-        } else {
-          setShowWorkerSetup(true);
-          setStatusMessage(
-            'No new jobs matched. Connect a signed-in Browser Worker below to scan Naukri, LinkedIn & Indeed directly.'
-          );
+        setStatusMessage('No new jobs matched those filters right now.');
+      }
+
+      if (workerStatus?.online && workerStatus?.paired && agentToken) {
+        const target = normalizeWorkerUrl(workerUrl);
+        if (target) {
+          await fetch(`${target}/jobs/run`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${agentToken}`,
+            },
+            body: JSON.stringify({
+              applications: [...newlyAdded, ...queuedJobs].slice(0, 20).map((a) => ({
+                id: a.id,
+                company: a.company,
+                role: a.role,
+                platform: a.platform,
+                applyMode: a.applyMode,
+                jobUrl: a.jobUrl,
+                location: a.location,
+                status: 'approved',
+                filledFields: a.filledFields || [],
+              })),
+              autoSubmit,
+              autoDiscover: true,
+              profile: buildProfilePayload(),
+            }),
+          }).catch(() => undefined);
         }
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Action failed.');
+      setErrorMessage(err instanceof Error ? err.message : 'Agent run failed.');
     } finally {
       setBusyAction(false);
     }
   };
 
-  const handleAutoApplySingle = async (job: JobApplication) => {
+  const handleRunSingleJob = async (job: JobApplication) => {
     setErrorMessage('');
-    if (isPaired) {
-      try {
-        await dispatchJobsToWorker([job], false);
-        setStatusMessage(
-          `Dispatched ${job.role} at ${job.company} to Browser Worker for automatic apply & submit.`
-        );
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Could not dispatch job.');
-      }
-      return;
-    }
-
-    const res = await inspectSingleJob(job);
-    setShowWorkerSetup(true);
-    if (res) {
+    try {
+      await runGeminiPlanOnJob(job);
       setStatusMessage(
-        `${job.company} NOT marked applied — ${res.summary}`
-      );
-    }
-  };
-
-  const handleStopWorker = async () => {
-    const target = normalizeWorkerUrl(workerUrl);
-    if (!target || !agentToken) return;
-    try {
-      await fetch(`${target}/decision`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${agentToken}`,
-        },
-        body: JSON.stringify({ action: 'stop' }),
-      });
-      setStatusMessage('Stop signal sent to Browser Worker.');
-      void pollWorker();
-    } catch {
-      setErrorMessage('Could not reach Browser Worker.');
-    }
-  };
-
-  const handleSaveWorkerConnection = async () => {
-    setErrorMessage('');
-    const normalized = normalizeWorkerUrl(workerUrlInput);
-    if (!normalized) {
-      setErrorMessage('Enter an HTTPS remote worker URL or http://127.0.0.1:4123.');
-      return;
-    }
-    const cleanTok = tokenInput.trim();
-    setWorkerUrl(normalized);
-    try {
-      localStorage.setItem('applypilot_worker_url', normalized);
-    } catch {
-      // ignore storage errors
-    }
-    onSetAgentToken(cleanTok);
-    const st = await pollWorker(normalized, cleanTok);
-    if (st?.online && st?.paired) {
-      setShowWorkerSetup(false);
-      setStatusMessage('Browser Worker connected! Tap "Fetch & Auto-Apply Now" to start applying automatically.');
-    } else if (st?.online && !st?.paired) {
-      setErrorMessage('Worker is online, but the pairing token did not match.');
-    } else {
-      setErrorMessage(`No reachable worker at ${normalized}. Start the script first or verify your tunnel URL.`);
-    }
-  };
-
-  const handleDownloadWorker = async () => {
-    setDownloading(true);
-    setErrorMessage('');
-    try {
-      const resumeFileName = profile?.resumeFileName || ATTACHED_RESUME_FILENAME;
-      const res = await fetch('/api/automation/generate-daemon', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          appOrigin: window.location.origin,
-          resumeFileName,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not generate worker script.');
-
-      downloadTextFile('applypilot-ai-agent.mjs', data.daemonScript, 'text/javascript;charset=utf-8');
-      window.setTimeout(() => {
-        downloadTextFile('start-ai-agent.sh', data.macLinuxLauncher, 'text/x-shellscript;charset=utf-8');
-      }, 250);
-      window.setTimeout(() => {
-        downloadTextFile('Start-AI-Agent.bat', data.windowsLauncher, 'text/plain;charset=utf-8');
-      }, 500);
-
-      setStatusMessage(
-        `Downloaded worker files. Place ${data.resumeFileName} in the same folder and start the worker once. Expose port 4123 via HTTPS (e.g. Cloudflare Tunnel) to control it directly from your phone.`
+        `Gemini AI Agent completed full page inspection & field plan for ${job.company}. Synced to your Android Phone Agent for automatic clicking & submission.`
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Download failed.');
-    } finally {
-      setDownloading(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Could not run AI agent on job.');
     }
   };
 
@@ -710,24 +628,33 @@ export function AIAgentView({
     setDownloadingAndroid(true);
     setErrorMessage('');
     try {
+      const origin = window.location.origin;
       const res = await fetch('/api/automation/generate-android-zip', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          appOrigin: window.location.origin,
+          appOrigin: origin,
+          aiServerUrl: origin.includes('ais-dev-') ? '' : origin,
+          syncToken,
           profile: buildProfilePayload(),
-          jobs: readyQueue.slice(0, 30).map((j) => ({
+          jobs: applications.slice(0, 40).map((j) => ({
+            id: j.id,
             company: j.company,
             role: j.role,
             platform: j.platform,
             jobUrl: j.jobUrl,
             location: j.location,
+            status: ['submitted', 'screening', 'assessment', 'interview', 'offer'].includes(
+              j.status
+            )
+              ? 'applied'
+              : 'approved',
           })),
         }),
       });
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Could not generate Android project.');
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || 'Could not generate Android ZIP.');
       }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -739,7 +666,7 @@ export function AIAgentView({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       setStatusMessage(
-        `Downloaded ApplyPilot-Android-Agent.zip with your profile and ${Math.min(readyQueue.length, 30)} queued job(s). Upload it to GitHub to build your real installable APK automatically (Actions -> Build Android APK).`
+        `Downloaded ApplyPilot-Android-Agent.zip (v4.0) pre-loaded with your exact profile, ${Math.min(applications.length, 40)} synced job(s), and Device Sync Token.`
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Android download failed.');
@@ -748,104 +675,85 @@ export function AIAgentView({
     }
   };
 
-  const copyText = useCallback(async (key: string, value: string) => {
-    const clean = (value || '').trim();
-    if (!clean) return;
+  const handleDownloadWorker = async () => {
+    setDownloadingWorker(true);
     try {
-      await navigator.clipboard.writeText(clean);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = clean;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-      } catch {
-        // ignore
-      }
-      document.body.removeChild(ta);
-    }
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
-  }, []);
-
-  const handleAskQuestion = async () => {
-    const q = questionInput.trim();
-    if (!q) return;
-    setAnsweringQuestion(true);
-    setQuestionAnswer('');
-    try {
-      const res = await fetch('/api/agent/answer-question', {
+      const res = await fetch('/api/automation/generate-daemon', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          question: q,
-          profile: buildProfilePayload(),
-          qaBank: qaBank.slice(0, 60).map((item) => ({
-            question: item.question,
-            keywords: item.keywords,
-            answer: item.answer,
-          })),
+          appOrigin: window.location.origin,
+          resumeFileName: profile?.resumeFileName || ATTACHED_RESUME_FILENAME,
         }),
       });
       const data = await res.json();
-      setQuestionAnswer(
-        data.answer
-          ? String(data.answer)
-          : 'No rule matched. Add this answer in Resume & Rules.'
-      );
-    } catch {
-      setQuestionAnswer('Could not answer right now.');
+      if (!res.ok) throw new Error(data.error || 'Could not generate worker.');
+      downloadTextFile('applypilot-ai-agent.mjs', data.daemonScript, 'text/javascript;charset=utf-8');
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Worker download failed.');
     } finally {
-      setAnsweringQuestion(false);
+      setDownloadingWorker(false);
     }
   };
 
-  const handleManualMarkApplied = async (job: JobApplication) => {
-    setMarkingId(job.id);
-    try {
-      if (job.status !== 'approved') {
-        const fields =
-          job.filledFields?.length > 0
-            ? job.filledFields
-            : buildAutoFilledFields(job.platform, job.applyMode, profile, qaBank, []);
-        const cl =
-          job.coverLetter || buildTailoredCoverLetter(job.company, job.role, profile);
-        await approveApplication(userId, job.id, fields, cl, 'Confirmed manually');
-      }
-      await markApplicationSubmitted(
-        userId,
-        job.id,
-        `${job.platform.toUpperCase()}-MAN-${Date.now().toString().slice(-6)}`,
-        'Submitted manually by user.'
-      );
-      await onRefresh();
-      setManualJob(null);
-      setStatusMessage(`Marked ${job.company} as Applied.`);
-    } finally {
-      setMarkingId(null);
+  const handleConnectWorker = async () => {
+    const normalized = normalizeWorkerUrl(workerUrlInput);
+    if (!normalized) {
+      setErrorMessage('Enter an HTTPS URL or http://127.0.0.1:4123.');
+      return;
     }
+    setWorkerUrl(normalized);
+    try {
+      localStorage.setItem('applypilot_worker_url', normalized);
+    } catch {
+      // ignore
+    }
+    onSetAgentToken(tokenInput.trim());
+    const st = await pollWorker(normalized, tokenInput.trim());
+    if (st?.online && st?.paired) {
+      setStatusMessage('Desktop Playwright Worker connected.');
+    } else {
+      setErrorMessage('Could not connect to Desktop Worker at that URL.');
+    }
+  };
+
+  const handleStopWorker = async () => {
+    const target = normalizeWorkerUrl(workerUrl);
+    if (!target || !agentToken) return;
+    await fetch(`${target}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${agentToken}` },
+      body: JSON.stringify({ action: 'stop' }),
+    }).catch(() => undefined);
+    setStatusMessage('Stop signal sent.');
+  };
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const togglePortal = (portalId: JobPlatform) => {
+    setPortals((prev) =>
+      prev.includes(portalId)
+        ? prev.length > 1
+          ? prev.filter((p) => p !== portalId)
+          : prev
+        : [...prev, portalId]
+    );
   };
 
   const isPaired = Boolean(workerStatus?.online && workerStatus?.paired);
   const isBusy = Boolean(workerStatus?.busy);
-  const resumeHref =
-    profile?.resumeUrl && isSafeHttpUrl(profile.resumeUrl)
-      ? profile.resumeUrl
-      : ATTACHED_RESUME_PUBLIC_URL;
-
-  const manualFields = useMemo(() => {
-    if (!manualJob) return [];
-    return manualJob.filledFields?.length > 0
-      ? manualJob.filledFields
-      : buildAutoFilledFields(manualJob.platform, manualJob.applyMode, profile, qaBank, []);
-  }, [manualJob, profile, qaBank]);
 
   return (
-    <div className="space-y-5 max-w-3xl">
-      {/* Candidate Strip */}
+    <div className="space-y-4 max-w-3xl">
+      {/* 1. Candidate Strip (matches Android v4.0 exactly) */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg px-4 py-3.5 sm:px-5 flex items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-semibold text-[#0F172A] truncate">
@@ -856,7 +764,7 @@ export function AIAgentView({
           </p>
           <p className="text-xs text-[#64748B] mt-0.5 truncate">
             {profile?.preferredLocations || 'Chennai, Bengaluru, Tamil Nadu, Kerala'} · Notice{' '}
-            {profile?.noticePeriodDays ?? 15}d
+            {profile?.noticePeriodDays ?? 30}d
           </p>
         </div>
         <button
@@ -869,18 +777,18 @@ export function AIAgentView({
         </button>
       </section>
 
-      {/* Honest Live Counters */}
+      {/* 2. Honest 3-Column KPI Strip (identical to Android v4.0: Queued | Applied | Total) */}
       <section className="grid grid-cols-3 bg-white border border-[#E2E8F0] rounded-lg divide-x divide-[#E2E8F0]">
         <div className="p-3.5 sm:p-4">
-          <p className="text-[11px] sm:text-xs text-[#64748B]">Ready to Apply</p>
+          <p className="text-[11px] sm:text-xs text-[#64748B]">Queued</p>
           <p className="text-2xl font-semibold text-[#1D4ED8] tabular-nums mt-0.5">
-            {readyQueue.length}
+            {queuedJobs.length}
           </p>
         </div>
         <div className="p-3.5 sm:p-4">
-          <p className="text-[11px] sm:text-xs text-[#64748B]">Actually Applied</p>
+          <p className="text-[11px] sm:text-xs text-[#64748B]">Applied</p>
           <p className="text-2xl font-semibold text-[#15803D] tabular-nums mt-0.5">
-            {submittedCount}
+            {appliedCount}
           </p>
         </div>
         <button
@@ -888,33 +796,32 @@ export function AIAgentView({
           onClick={onOpenJobs}
           className="p-3.5 sm:p-4 text-left hover:bg-[#F8FAFC] transition-colors"
         >
-          <p className="text-[11px] sm:text-xs text-[#64748B]">Total Saved</p>
+          <p className="text-[11px] sm:text-xs text-[#64748B]">Total</p>
           <p className="text-2xl font-semibold text-[#0F172A] tabular-nums mt-0.5">
             {applications.length}
           </p>
         </button>
       </section>
 
-      {/* Autonomous Agent Control Card */}
+      {/* 3. Autonomous AI Agent Control Card */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg p-4 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+        <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-[#0F172A]">
-              Autonomous Job Apply Agent
-            </h2>
-            <p className="text-xs text-[#64748B] mt-1 leading-relaxed">
-              True automatic clicking and submitting inside Naukri, LinkedIn &amp; Indeed requires a paired Playwright Browser Worker (controlled right from your phone).
+            <h2 className="text-base font-semibold text-[#0F172A]">Autonomous AI Agent</h2>
+            <p className="text-xs text-[#64748B] mt-0.5 leading-relaxed">
+              Live Gemini agent reads job pages, reasons through every question from your resume, and syncs the exact same queue &amp; trace with your Android app.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowWorkerSetup((v) => !v)}
-            className={`text-xs font-medium whitespace-nowrap shrink-0 text-left sm:text-right ${
-              isPaired ? 'text-[#15803D]' : 'text-[#B45309]'
-            }`}
-          >
-            {isPaired ? 'Worker Connected' : 'No Browser Worker'}
-          </button>
+          <div className="text-right shrink-0 space-y-0.5">
+            <p
+              className={`text-xs font-semibold whitespace-nowrap ${
+                aiReady ? 'text-[#15803D]' : 'text-[#B45309]'
+              }`}
+            >
+              {aiReady === null ? 'Checking AI...' : aiReady ? 'Gemini Live' : 'AI Offline'}
+            </p>
+            <p className="text-[11px] text-[#64748B] whitespace-nowrap">{syncStatus}</p>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -934,10 +841,9 @@ export function AIAgentView({
               onChange={(e) => setLocationFilter(e.target.value)}
               className="w-full h-11 px-3 text-sm bg-white border border-[#CBD5E1] rounded-md text-[#0F172A]"
             >
-              <option value="south_india_remote">Chennai, Bengaluru, TN, Kerala &amp; Remote</option>
-              <option value="south_india">Chennai, Bengaluru, TN &amp; Kerala</option>
-              <option value="kerala_tn">Tamil Nadu &amp; Kerala only</option>
-              <option value="chennai_bengaluru">Chennai, Bengaluru, Kochi &amp; Trivandrum</option>
+              <option value="south_india_remote">South India &amp; Remote</option>
+              <option value="south_india">South India only</option>
+              <option value="kerala_tn">Tamil Nadu &amp; Kerala</option>
               <option value="india">All India</option>
             </select>
           </label>
@@ -947,7 +853,7 @@ export function AIAgentView({
           {PORTAL_OPTIONS.map((opt) => (
             <label
               key={opt.id}
-              className="inline-flex items-center gap-2 text-sm text-[#0F172A] cursor-pointer select-none"
+              className="inline-flex items-center gap-2 text-xs sm:text-sm text-[#0F172A] cursor-pointer select-none"
             >
               <input
                 type="checkbox"
@@ -967,8 +873,8 @@ export function AIAgentView({
             onChange={(e) => setAutoSubmit(e.target.checked)}
             className="mt-0.5 w-4 h-4 rounded border-[#CBD5E1] text-[#1D4ED8]"
           />
-          <span className="text-xs text-[#334155] leading-relaxed">
-            <strong>Auto-apply &amp; submit without pausing</strong> — Worker fills forms, answers Naukri chatbot questions, uploads PDF, and clicks Submit automatically.
+          <span className="text-xs text-[#334155]">
+            <strong>Auto-apply &amp; submit without pausing</strong> — uses Gemini AI + your resume + dropdowns; pauses only on login, OTP, or CAPTCHA.
           </span>
         </label>
 
@@ -977,39 +883,35 @@ export function AIAgentView({
             <button
               type="button"
               onClick={handleStopWorker}
-              className="w-full sm:w-auto sm:flex-1 min-h-[48px] shrink-0 inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-medium bg-[#0F172A] text-white rounded-md hover:bg-[#1E293B]"
+              className="w-full sm:flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-medium bg-[#0F172A] text-white rounded-md"
             >
-              <Square className="w-4 h-4 shrink-0" />
-              Stop Autonomous Worker
+              <Square className="w-4 h-4" />
+              Stop Agent
             </button>
           ) : (
             <button
               type="button"
-              onClick={handlePrimaryAction}
+              onClick={handleFetchAndRunAgent}
               disabled={busyAction}
-              className="w-full sm:w-auto sm:flex-1 min-h-[48px] shrink-0 inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-medium bg-[#1D4ED8] text-white rounded-md hover:bg-[#1E40AF] disabled:opacity-60"
+              className="w-full sm:flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-medium bg-[#1D4ED8] text-white rounded-md hover:bg-[#1E40AF] disabled:opacity-60"
             >
               {busyAction ? (
-                <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+                <RefreshCw className="w-4 h-4 animate-spin" />
               ) : (
-                <Play className="w-4 h-4 shrink-0" />
+                <Play className="w-4 h-4" />
               )}
-              {isPaired
-                ? busyAction
-                  ? 'Starting worker...'
-                  : 'Fetch & Auto-Apply Now'
-                : busyAction
-                ? 'Fetching & checking portals...'
-                : 'Fetch Jobs & Check Auto-Apply'}
+              {busyAction ? 'AI Agent Working...' : 'Find Jobs & Run AI Agent'}
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => setShowWorkerSetup((v) => !v)}
-            className="w-full sm:w-auto min-h-[48px] shrink-0 px-4 py-3 text-xs font-medium bg-white border border-[#CBD5E1] text-[#0F172A] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
+            onClick={() => setShowDevices((v) => !v)}
+            className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-1.5 px-4 py-3 text-xs font-medium bg-white border border-[#CBD5E1] text-[#0F172A] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
           >
-            {isPaired ? 'Worker Settings' : 'Connect Auto-Apply Worker'}
+            <Smartphone className="w-4 h-4 text-[#1D4ED8]" />
+            Phone Sync &amp; APK
+            {showDevices ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
 
@@ -1025,194 +927,188 @@ export function AIAgentView({
           </div>
         )}
 
-        {/* Honest Remote/Local Playwright Worker Setup Panel */}
-        {(!isPaired || showWorkerSetup) && (
+        {/* Collapsible Phone Sync & APK / Desktop Worker Setup */}
+        {showDevices && (
           <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-4 space-y-3">
-            <div className="flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
-              <div className="space-y-1.5 text-xs text-[#334155] leading-relaxed">
-                <p>
-                  <strong>Why it says No Browser Worker:</strong> This phone app cannot silently tap inside Naukri, LinkedIn, or Indeed on its own, and no Playwright worker is connected yet.
-                </p>
-                <ol className="list-decimal pl-4 space-y-1 text-[#475569]">
-                  <li>Tap <strong>Download Worker Files</strong> and save them with your Resume PDF on a computer or cloud host.</li>
-                  <li>Run the launcher once and sign in to Naukri, LinkedIn, and Indeed once.</li>
-                  <li>Paste its Worker URL (HTTPS tunnel for phone, or <span className="font-mono">http://127.0.0.1:4123</span>) and Pairing Token below, then tap <strong>Connect Worker</strong>.</li>
-                </ol>
-              </div>
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-[#0F172A]">
+                Sync This Exact UI &amp; Data to Your Android Phone (v4.0)
+              </p>
+              <p className="text-[11px] text-[#475569] leading-relaxed">
+                Copy the Device Sync Token below into your Android app&apos;s <strong>Resume → Device Sync Token</strong> field—or download the updated v4.0 Android project with your token, profile, and all {applications.length} job(s) already pre-loaded.
+              </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
-                type="url"
-                value={workerUrlInput}
-                onChange={(e) => setWorkerUrlInput(e.target.value)}
-                placeholder="Worker URL (e.g. https://... or http://127.0.0.1:4123)"
-                className="h-10 px-3 text-xs font-mono bg-white border border-[#CBD5E1] rounded-md"
-              />
+            <div className="flex gap-2">
               <input
                 type="text"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="Pairing token"
-                className="h-10 px-3 text-xs font-mono bg-white border border-[#CBD5E1] rounded-md"
+                readOnly
+                value={syncToken}
+                className="flex-1 h-9 px-3 text-[11px] font-mono bg-white border border-[#CBD5E1] rounded-md text-[#0F172A]"
               />
+              <button
+                type="button"
+                onClick={() => copyText('sync_token', syncToken)}
+                className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium bg-white border border-[#CBD5E1] text-[#0F172A] rounded-md hover:bg-[#F1F5F9] whitespace-nowrap"
+              >
+                {copiedKey === 'sync_token' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#15803D]" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy Token
+                  </>
+                )}
+              </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={handleSaveWorkerConnection}
-                className="h-10 px-3.5 text-xs font-medium bg-[#0F172A] text-white rounded-md hover:bg-[#1E293B] whitespace-nowrap"
+                onClick={handleDownloadAndroidProject}
+                disabled={downloadingAndroid}
+                className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-[#0F172A] text-white rounded-md hover:bg-[#1E293B] disabled:opacity-60"
               >
-                Connect Worker
+                <Download className="w-3.5 h-3.5" />
+                {downloadingAndroid ? 'Building v4.0 ZIP...' : 'Download Android App v4.0 (.zip)'}
               </button>
               <button
                 type="button"
-                onClick={handleDownloadWorker}
-                disabled={downloading}
-                className="h-10 px-3.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-white border border-[#CBD5E1] text-[#0F172A] rounded-md hover:bg-[#F1F5F9] disabled:opacity-60 whitespace-nowrap"
+                onClick={() => void syncWithServer()}
+                className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-white border border-[#CBD5E1] text-[#0F172A] rounded-md hover:bg-[#F1F5F9]"
               >
-                <Download className="w-3.5 h-3.5 shrink-0" />
-                {downloading ? 'Preparing...' : 'Download Worker'}
+                <RefreshCw className="w-3.5 h-3.5" />
+                Sync Now
               </button>
-              <a
-                href={resumeHref}
-                download={profile?.resumeFileName || ATTACHED_RESUME_FILENAME}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="h-10 px-3.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-white border border-[#CBD5E1] text-[#334155] rounded-md hover:bg-[#F1F5F9] whitespace-nowrap"
-              >
-                <FileText className="w-3.5 h-3.5 shrink-0" />
-                Resume PDF
-              </a>
             </div>
 
             <button
               type="button"
-              onClick={() =>
-                copyText(
-                  'tunnel_cmd',
-                  'npm install playwright && npx playwright install chromium && node applypilot-ai-agent.mjs\n# In a second terminal (gives HTTPS Worker URL for your phone):\nnpx --yes cloudflared tunnel --url http://127.0.0.1:4123'
-                )
-              }
-              className="w-full h-9 px-3 inline-flex items-center justify-center gap-1.5 text-[11px] font-medium bg-white border border-[#CBD5E1] text-[#334155] rounded-md hover:bg-[#F1F5F9]"
+              onClick={() => setShowDesktopWorker((v) => !v)}
+              className="text-[11px] font-medium text-[#1D4ED8] hover:underline inline-flex items-center gap-1"
             >
-              {copiedKey === 'tunnel_cmd' ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-[#15803D]" />
-                  Copied Worker + Phone Tunnel Commands
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  Copy One-Time Worker + Phone Tunnel Commands
-                </>
-              )}
+              {showDesktopWorker ? 'Hide' : 'Advanced:'} Desktop Playwright Worker ({isPaired ? 'Connected' : 'Optional'})
             </button>
+
+            {showDesktopWorker && (
+              <div className="pt-2 border-t border-[#E2E8F0] space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="url"
+                    value={workerUrlInput}
+                    onChange={(e) => setWorkerUrlInput(e.target.value)}
+                    placeholder="https://... or http://127.0.0.1:4123"
+                    className="h-9 px-3 text-xs font-mono bg-white border border-[#CBD5E1] rounded-md"
+                  />
+                  <input
+                    type="text"
+                    value={tokenInput}
+                    onChange={(e) => setTokenInput(e.target.value)}
+                    placeholder="Worker pairing token"
+                    className="h-9 px-3 text-xs font-mono bg-white border border-[#CBD5E1] rounded-md"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleConnectWorker}
+                    className="h-9 px-3 text-xs font-medium bg-[#0F172A] text-white rounded-md"
+                  >
+                    Connect Worker
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadWorker}
+                    disabled={downloadingWorker}
+                    className="h-9 px-3 text-xs font-medium bg-white border border-[#CBD5E1] rounded-md"
+                  >
+                    {downloadingWorker ? 'Preparing...' : 'Download Worker'}
+                  </button>
+                  <a
+                    href={profile?.resumeUrl && isSafeHttpUrl(profile.resumeUrl) ? profile.resumeUrl : ATTACHED_RESUME_PUBLIC_URL}
+                    download={profile?.resumeFileName || ATTACHED_RESUME_FILENAME}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="h-9 px-3 inline-flex items-center gap-1 text-xs font-medium bg-white border border-[#CBD5E1] rounded-md"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    Resume PDF
+                  </a>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
 
-      {/* Native Android Accessibility App Card (Runs 100% on Android without a PC) */}
+      {/* 4. Live Step-by-Step AI Agent Execution Trace (identical to Android v4.0) */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg p-4 sm:p-5 space-y-3">
-        <div className="flex items-start gap-2.5">
-          <Smartphone className="w-5 h-5 text-[#1D4ED8] shrink-0 mt-0.5" />
-          <div className="space-y-1 min-w-0">
-            <h3 className="text-sm font-semibold text-[#0F172A]">
-              Native Android Auto-Apply App (Kotlin + Accessibility)
-            </h3>
-            <p className="text-xs text-[#475569] leading-relaxed">
-              This is the real on-phone solution that taps <strong>Apply / Next / Submit</strong> and fills your resume fields directly inside the Naukri, LinkedIn, Indeed, and Chrome apps—scoped strictly to those 4 apps and pre-loaded with your profile and {Math.min(readyQueue.length, 30)} queued job(s).
-            </p>
-          </div>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#0F172A] inline-flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-[#1D4ED8]" />
+            Live AI Agent Trace
+          </h3>
+          <span className="text-xs text-[#64748B] tabular-nums">{trace.length} steps</span>
         </div>
 
-        <button
-          type="button"
-          onClick={handleDownloadAndroidProject}
-          disabled={downloadingAndroid}
-          className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-medium bg-[#0F172A] text-white rounded-md hover:bg-[#1E293B] disabled:opacity-60"
-        >
-          <Download className="w-4 h-4 shrink-0" />
-          {downloadingAndroid ? 'Building Android ZIP...' : 'Download Android App Project (.zip)'}
-        </button>
-
-        <ol className="list-decimal pl-4 space-y-1 text-[11px] text-[#64748B] leading-relaxed">
-          <li>Unzip and upload to a free (private) GitHub repo—includes <span className="font-mono text-[#334155]">.github/workflows/build-apk.yml</span> so GitHub builds your installable <span className="font-mono text-[#334155]">app-debug.apk</span> automatically in ~3 min (or open in Android Studio).</li>
-          <li>Install the APK on your Android phone and enable <strong>ApplyPilot Job Apply Assistant</strong> under Accessibility settings.</li>
-          <li>Tap <strong>Open &amp; Auto-Apply</strong> on any job—pauses safely on login, OTP, or CAPTCHA screens.</li>
-        </ol>
+        {trace.length === 0 ? (
+          <p className="text-xs text-[#64748B] leading-relaxed">
+            Every Observe, Think, Fill, Dropdown, Error-Fix, and Submit step executed by Gemini AI or your Android Phone Agent streams here in real time.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+            {trace.slice(0, 20).map((step) => (
+              <div
+                key={step.id}
+                className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md px-3 py-2 space-y-0.5"
+              >
+                <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                  <span className={`font-bold ${phaseStyle(step.phase)}`}>
+                    {step.phase} · {step.source.toUpperCase()}
+                  </span>
+                  <span className="text-[#64748B]">{step.ts}</span>
+                </div>
+                <p className="text-xs font-medium text-[#0F172A]">
+                  {step.target}
+                  {step.value ? <span className="text-[#334155]"> → {step.value}</span> : null}
+                </p>
+                {step.reason && (
+                  <p className="text-[11px] text-[#475569] leading-snug">{step.reason}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Live Worker Monitor (shown when connected or running) */}
-      {isPaired && (
-        <section className="bg-white border border-[#E2E8F0] rounded-lg p-4 sm:p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-[#0F172A]">Live Browser Worker Feed</h3>
-            <span className="text-xs text-[#64748B] tabular-nums">
-              {workerStatus?.appliedCount || 0} submitted · {workerStatus?.skippedCount || 0} skipped
-            </span>
-          </div>
-          <p className="text-xs text-[#334155]">
-            {workerStatus?.message || 'Worker ready.'}
-          </p>
-          {workerStatus?.currentApp && (
-            <p className="text-xs text-[#64748B]">
-              Active: {workerStatus.currentApp.role} at {workerStatus.currentApp.company} (
-              {workerStatus.currentApp.platform.toUpperCase()})
-              {workerStatus.total ? ` — ${workerStatus.currentIndex}/${workerStatus.total}` : ''}
-              {workerStatus.filledCount ? ` · ${workerStatus.filledCount} fields filled` : ''}
-            </p>
-          )}
-          {workerStatus?.screenshotDataUrl && (
-            <div className="border border-[#E2E8F0] rounded-md overflow-hidden bg-[#F8FAFC]">
-              <img
-                src={workerStatus.screenshotDataUrl}
-                alt="Live Browser Worker view"
-                className="w-full h-auto max-h-80 object-contain"
-              />
-            </div>
-          )}
-          {workerStatus?.logs && workerStatus.logs.length > 0 && (
-            <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-3 space-y-1 max-h-48 overflow-y-auto">
-              {workerStatus.logs.slice(0, 10).map((line, idx) => (
-                <p key={idx} className="text-[11px] font-mono text-[#334155]">
-                  {line}
-                </p>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Ready to Apply Queue (HONEST per-job status & real blocker check) */}
+      {/* 5. Unified Job Queue */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
         <div className="px-4 py-3.5 sm:px-5 border-b border-[#E2E8F0] flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-[#0F172A]">
-            Ready to Apply ({readyQueue.length})
-          </h3>
+          <h3 className="text-sm font-semibold text-[#0F172A]">Queued ({queuedJobs.length})</h3>
           <button
             type="button"
             onClick={onOpenJobs}
             className="text-xs font-medium text-[#1D4ED8] whitespace-nowrap"
           >
-            View Applied ({submittedCount})
+            View Applied ({appliedCount})
           </button>
         </div>
 
-        {readyQueue.length === 0 ? (
+        {queuedJobs.length === 0 ? (
           <div className="p-6 text-center space-y-1">
-            <p className="text-sm font-medium text-[#0F172A]">No unapplied jobs in queue</p>
+            <p className="text-sm font-medium text-[#0F172A]">No queued jobs yet</p>
             <p className="text-xs text-[#64748B]">
-              Tap <strong>Fetch Jobs</strong> above to pull fresh South India React.js &amp; Frontend openings.
+              Tap <strong>Find Jobs &amp; Run AI Agent</strong> above to pull matching openings and prepare full AI application plans.
             </p>
           </div>
         ) : (
           <div className="divide-y divide-[#E2E8F0]">
-            {readyQueue.slice(0, 25).map((job) => {
-              const check = inspectResults[job.id];
-              const isInspecting = inspectingId === job.id;
+            {queuedJobs.slice(0, 25).map((job) => {
+              const plan = jobPlans[job.id];
+              const isPlanning = planningJobId === job.id;
               return (
                 <div key={job.id} className="px-4 py-3.5 sm:px-5 space-y-2.5">
                   <div className="flex items-start justify-between gap-3">
@@ -1223,52 +1119,67 @@ export function AIAgentView({
                       <p className="text-xs text-[#64748B] truncate mt-0.5">
                         {job.company} · {job.location} · {PLATFORM_LABELS[job.platform]}
                       </p>
-                      <p className="text-[11px] font-medium text-[#1D4ED8] mt-1">
-                        Not Applied Yet
-                      </p>
+                      <div className="flex items-center gap-3 mt-1">
+                        <span className="text-[11px] font-medium text-[#1D4ED8]">
+                          {plan ? `AI Plan Ready (${plan.answers.length} fields)` : 'Queued for Agent'}
+                        </span>
+                        <a
+                          href={job.jobUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] text-[#64748B] hover:text-[#0F172A] inline-flex items-center gap-1"
+                        >
+                          View posting
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isInspecting || isBusy}
-                        onClick={() => handleAutoApplySingle(job)}
-                        className="h-9 px-3 text-xs font-medium bg-[#1D4ED8] text-white rounded-md hover:bg-[#1E40AF] disabled:opacity-60 whitespace-nowrap"
-                      >
-                        {isInspecting ? 'Checking...' : 'Auto-Apply'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setManualJob(job);
-                          setQuestionInput('');
-                          setQuestionAnswer('');
-                        }}
-                        className="h-9 px-2.5 text-xs font-medium bg-white border border-[#CBD5E1] text-[#334155] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
-                      >
-                        Open
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={isPlanning || busyAction}
+                      onClick={() => handleRunSingleJob(job)}
+                      className="h-9 px-3.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-md hover:bg-[#1E40AF] disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      {isPlanning ? 'Analyzing...' : 'Run AI Agent'}
+                    </button>
                   </div>
 
-                  {check && (
-                    <div className="text-[11px] bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded px-3 py-2 space-y-1.5 leading-relaxed">
-                      <p>
-                        <strong>{check.blocker === 'login_required' ? 'Login required' : check.blocker === 'recaptcha' ? 'Bot check (reCAPTCHA)' : check.blocker === 'cloudflare' ? 'Bot check (Cloudflare)' : check.blocker === 'captcha' ? 'CAPTCHA check' : 'Browser required'}:</strong>{' '}
-                        {check.summary}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setManualJob(job);
-                          setQuestionInput('');
-                          setQuestionAnswer('');
-                        }}
-                        className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] hover:underline"
-                      >
-                        Open &amp; copy auto-filled details
-                        <ExternalLink className="w-3 h-3" />
-                      </button>
+                  {plan && (
+                    <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#0F172A]">
+                          {plan.atsLabel} · {plan.aiModel}
+                        </span>
+                        <span
+                          className={`font-medium ${
+                            plan.blocker === 'none' ? 'text-[#15803D]' : 'text-[#B45309]'
+                          }`}
+                        >
+                          {plan.blocker === 'none'
+                            ? 'Ready for Auto-Submit'
+                            : `Synced to Phone (${plan.blocker.replace(/_/g, ' ')})`}
+                        </span>
+                      </div>
+                      {plan.summary && (
+                        <p className="text-[11px] text-[#334155] leading-relaxed">{plan.summary}</p>
+                      )}
+                      {plan.answers.length > 0 && (
+                        <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded bg-white">
+                          {plan.answers.slice(0, 6).map((a, idx) => (
+                            <div key={idx} className="px-2.5 py-1.5">
+                              <p className="text-[10px] font-medium text-[#64748B]">{a.field}</p>
+                              <p className="text-[11px] font-medium text-[#0F172A]">{a.value}</p>
+                              <p className="text-[10px] text-[#64748B]">{a.reasoning}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {plan.coverLetter && (
+                        <p className="text-[11px] text-[#475569] italic line-clamp-3">
+                          {plan.coverLetter}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1277,128 +1188,6 @@ export function AIAgentView({
           </div>
         )}
       </section>
-
-      {/* Manual Assist Drawer/Modal (only opened if user taps "Manual") */}
-      {manualJob && (
-        <div className="fixed inset-0 z-50 bg-[#0F172A]/45 flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white w-full sm:max-w-lg max-h-[90vh] rounded-t-xl sm:rounded-lg flex flex-col overflow-hidden border border-[#E2E8F0]">
-            <div className="px-4 py-3.5 border-b border-[#E2E8F0] flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-[#0F172A] truncate">
-                  {manualJob.role}
-                </p>
-                <p className="text-xs text-[#64748B] truncate">
-                  {manualJob.company} · Manual apply fallback
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setManualJob(null)}
-                className="p-1 text-[#64748B]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              <div className="flex gap-2">
-                <a
-                  href={manualJob.jobUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 h-11 inline-flex items-center justify-center gap-1.5 text-sm font-medium bg-[#1D4ED8] text-white rounded-md"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  Open on {PLATFORM_LABELS[manualJob.platform]}
-                </a>
-                <button
-                  type="button"
-                  disabled={markingId === manualJob.id}
-                  onClick={() => handleManualMarkApplied(manualJob)}
-                  className="h-11 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium bg-[#15803D] text-white rounded-md disabled:opacity-60 whitespace-nowrap"
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {markingId === manualJob.id ? 'Saving...' : 'Mark Applied'}
-                </button>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="text-xs font-semibold text-[#0F172A]">Tap to copy details</p>
-                <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-md">
-                  {manualFields
-                    .filter((f) => f.value.trim())
-                    .slice(0, 10)
-                    .map((f) => (
-                      <button
-                        key={f.key}
-                        type="button"
-                        onClick={() => copyText(f.key, f.value)}
-                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[#F8FAFC]"
-                      >
-                        <span className="min-w-0">
-                          <span className="block text-[11px] text-[#64748B]">{f.label}</span>
-                          <span className="block text-xs font-medium text-[#0F172A] truncate">
-                            {f.value}
-                          </span>
-                        </span>
-                        <span className="text-[11px] text-[#1D4ED8] inline-flex items-center gap-1 shrink-0">
-                          {copiedKey === f.key ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-[#15803D]" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              Copy
-                            </>
-                          )}
-                        </span>
-                      </button>
-                    ))}
-                </div>
-              </div>
-
-              <div className="space-y-2 border-t border-[#E2E8F0] pt-3">
-                <p className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                  Screening / chatbot question helper
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={questionInput}
-                    onChange={(e) => setQuestionInput(e.target.value)}
-                    placeholder="Paste question..."
-                    className="flex-1 h-9 px-3 text-xs border border-[#CBD5E1] rounded-md"
-                  />
-                  <button
-                    type="button"
-                    disabled={answeringQuestion}
-                    onClick={handleAskQuestion}
-                    className="h-9 px-3 text-xs font-medium bg-[#0F172A] text-white rounded-md"
-                  >
-                    {answeringQuestion ? '...' : 'Answer'}
-                  </button>
-                </div>
-                {questionAnswer && (
-                  <button
-                    type="button"
-                    onClick={() => copyText('manual_qa', questionAnswer)}
-                    className="w-full text-left px-3 py-2 text-xs bg-[#F8FAFC] border border-[#E2E8F0] rounded-md flex items-center justify-between gap-2"
-                  >
-                    <span>{questionAnswer}</span>
-                    <span className="text-[11px] text-[#1D4ED8] shrink-0">
-                      {copiedKey === 'manual_qa' ? 'Copied' : 'Copy'}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
