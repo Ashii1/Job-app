@@ -59,6 +59,7 @@ data class CandidateRules(
     val skills: String = "React.js, Next.js, TypeScript, JavaScript, Tailwind CSS, Material UI, AG Grid",
     val linkedinUrl: String = "",
     val githubUrl: String = "",
+    val aiServerUrl: String = "",
     val resumeText: String = DEFAULT_RESUME_TEXT,
     val willingToRelocate: Boolean = true,
     val requiresSponsorship: Boolean = false
@@ -112,7 +113,12 @@ object AgentState {
     val scrollCountThisJob = mutableStateOf(0)
     val resumeManualClickedThisJob = mutableStateOf(false)
     val awaitingCountryPickThisJob = mutableStateOf(false)
+    val liveStatusText = mutableStateOf("Idle")
     val lastSearchSummary = mutableStateOf("")
+    var lastScreenHash: String = ""
+    var unchangedScrolls: Int = 0
+    var loadingWaits: Int = 0
+    val attemptedKeysThisJob = mutableSetOf<String>()
     val jobs = mutableStateListOf<JobItem>()
     val logs = mutableStateListOf<String>()
 
@@ -151,6 +157,7 @@ object AgentState {
                 skills = o.optString("skills", d.skills),
                 linkedinUrl = o.optString("linkedinUrl", d.linkedinUrl),
                 githubUrl = o.optString("githubUrl", d.githubUrl),
+                aiServerUrl = o.optString("aiServerUrl", d.aiServerUrl),
                 resumeText = o.optString("resumeText", d.resumeText),
                 willingToRelocate = o.optBoolean("willingToRelocate", d.willingToRelocate),
                 requiresSponsorship = o.optBoolean("requiresSponsorship", d.requiresSponsorship)
@@ -183,6 +190,7 @@ object AgentState {
             put("skills", cleaned.skills)
             put("linkedinUrl", cleaned.linkedinUrl)
             put("githubUrl", cleaned.githubUrl)
+            put("aiServerUrl", cleaned.aiServerUrl)
             put("resumeText", cleaned.resumeText)
             put("willingToRelocate", cleaned.willingToRelocate)
             put("requiresSponsorship", cleaned.requiresSponsorship)
@@ -292,14 +300,20 @@ object AgentState {
         scrollCountThisJob.value = 0
         resumeManualClickedThisJob.value = false
         awaitingCountryPickThisJob.value = false
+        lastScreenHash = ""
+        unchangedScrolls = 0
+        loadingWaits = 0
+        attemptedKeysThisJob.clear()
+        liveStatusText.value = "Opening ${job.targetAppLabel()}..."
         job.status.value = JobStatus.APPLYING
         isRunning.value = true
         persistJobs()
-        log("Armed Agent for ${job.company} (${job.targetAppLabel()}).")
+        log("Armed AI Agent for ${job.company} (${job.targetAppLabel()}).")
     }
 
     fun stopAgent(reason: String? = null) {
         isRunning.value = false
+        if (!reason.isNullOrBlank()) liveStatusText.value = reason.take(42)
         val current = activeJob()
         if (current != null && current.status.value == JobStatus.APPLYING) {
             current.status.value = JobStatus.APPROVED

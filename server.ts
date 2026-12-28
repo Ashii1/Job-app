@@ -964,6 +964,184 @@ app.post('/api/agent/answer-question', async (req, res) => {
   }
 });
 
+const decideActionSchema = z.object({
+  snapshot: z.object({
+    portal: z.string().max(40).default('Portal'),
+    pageType: z.string().max(40).default('unknown'),
+    headings: z.array(z.string().max(160)).max(12).default([]),
+    elements: z
+      .array(
+        z.object({
+          id: z.number().int().positive(),
+          kind: z.enum(['input', 'button', 'option', 'text']),
+          label: z.string().max(160),
+          value: z.string().max(160).optional(),
+          checked: z.boolean().optional(),
+        })
+      )
+      .max(60)
+      .default([]),
+  }),
+  profile: z
+    .object({
+      firstName: z.string().max(80).optional(),
+      lastName: z.string().max(80).optional(),
+      fullName: z.string().max(120).optional(),
+      email: z.string().max(120).optional(),
+      country: z.string().max(60).optional(),
+      phone: z.string().max(40).optional(),
+      currentLocation: z.string().max(120).optional(),
+      preferredLocations: z.string().max(240).optional(),
+      experienceYears: z.string().max(20).optional(),
+      currentCompany: z.string().max(120).optional(),
+      currentTitle: z.string().max(120).optional(),
+      currentCtc: z.string().max(60).optional(),
+      expectedCtc: z.string().max(60).optional(),
+      noticePeriodDays: z.string().max(30).optional(),
+      skills: z.string().max(400).optional(),
+      linkedinUrl: z.string().max(240).optional(),
+      willingToRelocate: z.boolean().optional(),
+      requiresSponsorship: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+const ALLOWED_AGENT_ACTIONS = new Set([
+  'click',
+  'fill',
+  'scroll_down',
+  'pause_login',
+  'done_applied',
+  'wait',
+]);
+
+app.post('/api/agent/decide-action', async (req, res) => {
+  const parsed = decideActionSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid page snapshot payload.' });
+    return;
+  }
+
+  if (!geminiClient) {
+    res.status(503).json({ error: 'AI decision service is unavailable.' });
+    return;
+  }
+
+  const { snapshot, profile } = parsed.data;
+  const p = profile || {};
+  const validIds = new Set(snapshot.elements.map((e) => e.id));
+
+  const systemInstruction = [
+    'You are an autonomous mobile job-application agent analyzing an Android accessibility screen snapshot.',
+    'Choose the SINGLE best next action to progress the job application.',
+    'Allowed actions: click, fill, scroll_down, pause_login, done_applied, wait.',
+    'Safety rules:',
+    '- If you see login, password, OTP, verification code, or CAPTCHA, return pause_login.',
+    '- If the screen confirms the application was already sent or submitted, return done_applied.',
+    '- NEVER click delete, sign out, log out, withdraw, cancel, report, share, or unsubscribe.',
+    '- For click or fill, elementId MUST match an id in snapshot.elements; otherwise use 0.',
+    '- For fill, provide the exact value from the candidate profile (leave empty if unknown).',
+    '- Only choose scroll_down if no actionable input, option, or Apply/Next/Review/Submit button is visible.',
+    '- Keep reason under 12 words.',
+  ].join('\n');
+
+  const inputPayload = JSON.stringify({
+    snapshot,
+    candidate: {
+      firstName: p.firstName || '',
+      lastName: p.lastName || '',
+      fullName: p.fullName || '',
+      email: p.email || '',
+      country: p.country || 'India',
+      phone: p.phone || '',
+      currentLocation: p.currentLocation || '',
+      preferredLocations: p.preferredLocations || '',
+      experienceYears: p.experienceYears || '',
+      currentCompany: p.currentCompany || '',
+      currentTitle: p.currentTitle || '',
+      currentCtc: p.currentCtc || '',
+      expectedCtc: p.expectedCtc || '',
+      noticePeriodDays: p.noticePeriodDays || '',
+      skills: p.skills || '',
+      linkedinUrl: p.linkedinUrl || '',
+      willingToRelocate: p.willingToRelocate ?? true,
+      requiresSponsorship: p.requiresSponsorship ?? false,
+    },
+  });
+
+  try {
+    const interaction = await Promise.race([
+      geminiClient.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: inputPayload,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['click', 'fill', 'scroll_down', 'pause_login', 'done_applied', 'wait'],
+              },
+              elementId: { type: 'integer' },
+              value: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['action', 'elementId', 'value', 'reason'],
+          },
+        },
+        store: false,
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 7000)),
+    ]);
+
+    let rawText = (interaction as { output_text?: string }).output_text || '';
+    if (!rawText) {
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text' && block.text) rawText += block.text;
+          }
+        }
+      }
+    }
+
+    const decision = JSON.parse(rawText.trim()) as {
+      action?: string;
+      elementId?: number;
+      value?: string;
+      reason?: string;
+    };
+
+    const action = typeof decision.action === 'string' && ALLOWED_AGENT_ACTIONS.has(decision.action)
+      ? decision.action
+      : 'wait';
+    const elementId = Number.isInteger(decision.elementId) ? Number(decision.elementId) : 0;
+
+    if ((action === 'click' || action === 'fill') && !validIds.has(elementId)) {
+      res.json({
+        action: 'scroll_down',
+        elementId: 0,
+        value: '',
+        reason: 'Target element not found on current screen.',
+      });
+      return;
+    }
+
+    res.json({
+      action,
+      elementId: action === 'click' || action === 'fill' ? elementId : 0,
+      value: typeof decision.value === 'string' ? decision.value.slice(0, 400) : '',
+      reason: typeof decision.reason === 'string' ? decision.reason.slice(0, 120) : 'AI decision',
+    });
+  } catch {
+    res.status(503).json({ error: 'AI decision request timed out or failed.' });
+  }
+});
+
 const inspectUrlSchema = z.object({
   jobUrl: z.string().min(8).max(600),
 });

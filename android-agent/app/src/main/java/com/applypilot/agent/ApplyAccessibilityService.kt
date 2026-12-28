@@ -1,24 +1,62 @@
 package com.applypilot.agent
 
 import android.accessibilityservice.AccessibilityService
-import android.os.Build
+import android.accessibilityservice.GestureDescription
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
+import android.widget.TextView
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class ApplyAccessibilityService : AccessibilityService() {
 
-    private var lastActionAt = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val aiExecutor = Executors.newSingleThreadExecutor()
+    private var aiInFlight = false
+    private var lastTickAt = 0L
+
+    private var overlayView: LinearLayout? = null
+    private var overlayText: TextView? = null
+    private var windowManager: WindowManager? = null
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (AgentState.isRunning.value) {
+                runAgentCycle()
+                mainHandler.postDelayed(this, 1100L)
+            } else {
+                hideOverlay()
+                mainHandler.postDelayed(this, 1500L)
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         AgentState.init(applicationContext)
         AgentState.isServiceConnected.value = true
-        AgentState.log("Accessibility Agent connected (Naukri, LinkedIn, Indeed & Chrome).")
+        windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
+        AgentState.log("AI Accessibility Agent connected (Page Analyzer + Gesture Tap + Overlay).")
+        mainHandler.removeCallbacks(tickRunnable)
+        mainHandler.postDelayed(tickRunnable, 900L)
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(tickRunnable)
+        aiExecutor.shutdownNow()
+        hideOverlay()
         AgentState.isServiceConnected.value = false
         AgentState.isRunning.value = false
         super.onDestroy()
@@ -31,119 +69,180 @@ class ApplyAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AgentState.isRunning.value) return
         val pkg = event?.packageName?.toString().orEmpty()
-        if (pkg == applicationContext.packageName) return
-
+        if (pkg == applicationContext.packageName) {
+            hideOverlay()
+            return
+        }
         val now = System.currentTimeMillis()
-        if (now - lastActionAt < 900L) return
+        if (now - lastTickAt >= 700L) {
+            runAgentCycle()
+        }
+    }
 
+    private fun runAgentCycle() {
+        if (!AgentState.isRunning.value || aiInFlight) return
         val root = rootInActiveWindow ?: return
-        val job = AgentState.activeJob()
-
-        // Safety cap to prevent runaway looping on unexpected portal screens.
-        if (AgentState.actionCountThisJob.value >= 35) {
-            AgentState.stopAgent("Paused after 35 automatic steps — review remaining required fields manually.")
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg.isBlank() || pkg == applicationContext.packageName) {
+            hideOverlay()
             return
         }
 
-        // 1. Pause safely on login, password, OTP, or CAPTCHA screens.
-        if (containsSensitivePrompt(root)) {
+        lastTickAt = System.currentTimeMillis()
+        val job = AgentState.activeJob()
+        val snapshot = PageAnalyzer.analyze(root, pkg)
+        showOverlay(AgentState.liveStatusText.value)
+
+        // Track scroll effectiveness so we never endlessly scroll at bottom of page.
+        if (snapshot.screenHash != AgentState.lastScreenHash) {
+            AgentState.lastScreenHash = snapshot.screenHash
+            AgentState.unchangedScrolls = 0
+        }
+
+        if (AgentState.actionCountThisJob.value >= 38) {
+            stopWithStatus("Paused after 38 steps — check page manually.")
+            return
+        }
+
+        // 0. Wait politely while portal finishes loading spinner.
+        if (snapshot.pageType == PageType.LOADING) {
+            AgentState.loadingWaits += 1
+            updateStatus("Loading ${snapshot.portalLabel()}...")
+            if (AgentState.loadingWaits >= 6) {
+                AgentState.loadingWaits = 0
+                tryScrollForward(root, snapshot, "Waiting finished — scanning page...")
+            }
+            return
+        }
+        AgentState.loadingWaits = 0
+
+        // 1. Hard safety stop on Password / OTP / CAPTCHA / Login screens.
+        if (snapshot.pageType == PageType.SENSITIVE_AUTH) {
             if (job != null) AgentState.setJobStatus(job, JobStatus.PAUSED)
             AgentState.isRunning.value = false
-            AgentState.log("Paused on login / OTP / CAPTCHA — complete it once, then tap Open & Auto-Apply again.")
+            updateStatus("Paused: Complete Login/OTP")
+            AgentState.log("[${snapshot.portalLabel()}] SENSITIVE_AUTH detected — paused for you to sign in or pass OTP/CAPTCHA.")
             return
         }
 
-        // 2. Detect confirmed application submission.
-        val confirmPhrases = listOf(
-            "application sent",
-            "applied successfully",
-            "successfully applied",
-            "application submitted",
-            "thank you for applying",
-            "you've applied",
-            "your application was sent"
-        )
-        if (hasAnyText(root, confirmPhrases)) {
+        // 2. Confirmed application submitted.
+        if (snapshot.pageType == PageType.CONFIRMATION) {
             if (job != null && job.status.value != JobStatus.APPLIED) {
                 AgentState.setJobStatus(job, JobStatus.APPLIED)
-                AgentState.log("Confirmed Applied: ${job.company}!")
             }
             AgentState.isRunning.value = false
-            lastActionAt = now
+            updateStatus("Applied!")
+            AgentState.log("[${snapshot.portalLabel()}] Confirmation detected — marked ${job?.company ?: "job"} as Applied!")
+            mainHandler.postDelayed({ hideOverlay() }, 3000L)
             return
         }
 
-        // 3. Detect already-applied roles cleanly.
-        if (hasExactText(root, listOf("already applied", "you applied"))) {
+        // 3. Already applied.
+        if (snapshot.pageType == PageType.ALREADY_APPLIED) {
             if (job != null && job.status.value != JobStatus.APPLIED) {
                 AgentState.setJobStatus(job, JobStatus.ALREADY_APPLIED)
-                AgentState.log("Skipped already-applied role: ${job.company}.")
             }
             AgentState.isRunning.value = false
-            lastActionAt = now
+            updateStatus("Already applied")
+            AgentState.log("[${snapshot.portalLabel()}] Already applied to ${job?.company ?: "job"} — skipped.")
+            mainHandler.postDelayed({ hideOverlay() }, 2500L)
             return
         }
 
-        // 4. If we just typed "India" into a Country dropdown combobox, select the popup option now.
+        // 4. Dismiss cookie / notification popups blocking the job page.
+        if (snapshot.pageType == PageType.POPUP_OR_COOKIE) {
+            val dismissBtn = findBestButton(snapshot.buttons, listOf("accept all", "accept cookies", "allow all", "got it", "not now", "maybe later", "no thanks"))
+            if (dismissBtn != null) {
+                AgentState.actionCountThisJob.value += 1
+                updateStatus("Dismissing popup...")
+                AgentState.log("[${snapshot.portalLabel()}] Dismissing '${dismissBtn.label}'.")
+                tapElement(dismissBtn)
+                return
+            }
+        }
+
+        // 5. If we just typed "India" into a Country combobox, pick the matching dropdown option.
         if (AgentState.awaitingCountryPickThisJob.value) {
             val targetCountry = AgentState.rules.value.country.ifBlank { "India" }.lowercase(Locale.getDefault())
-            val option = findClickableOptionContaining(root, listOf("$targetCountry +91", "$targetCountry (+91)", targetCountry))
-            if (option != null && option.isEnabled && option.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            val option = snapshot.buttons.firstOrNull { btn ->
+                val l = btn.label.lowercase(Locale.getDefault())
+                l == targetCountry || l.startsWith("$targetCountry +") || l.startsWith("$targetCountry (")
+            }
+            if (option != null) {
                 AgentState.awaitingCountryPickThisJob.value = false
                 AgentState.actionCountThisJob.value += 1
-                AgentState.log("Selected country option: ${AgentState.rules.value.country.ifBlank { "India" }}.")
-                lastActionAt = now
+                updateStatus("Picking $targetCountry...")
+                AgentState.log("[${snapshot.portalLabel()}] Selecting country option '${option.label}'.")
+                tapElement(option)
                 return
             }
         }
 
-        // 5. Fill empty fields (AND repair obvious Country/First Name/Last Name mismatches).
-        val filled = fillAndRepairInputs(root)
-        if (filled > 0) {
-            AgentState.actionCountThisJob.value += 1
-            AgentState.log("Auto-filled $filled form field(s).")
-            lastActionAt = now
-            return
+        // 6. Smart fill empty OR mis-filled INPUT fields using spatial labels.
+        for (input in snapshot.inputs) {
+            val labelLow = input.label.lowercase(Locale.getDefault())
+            val ans = AgentState.answerForHint(input.label)
+            if (ans.isBlank()) continue
+            val attemptKey = "fill:${snapshot.screenHash}:${input.id}:${labelLow.take(24)}"
+            if (AgentState.attemptedKeysThisJob.contains(attemptKey)) continue
+
+            val needsRepair = shouldRepairMisfilledValue(labelLow, input.currentValue, ans)
+            if (input.currentValue.isBlank() || needsRepair) {
+                AgentState.attemptedKeysThisJob.add(attemptKey)
+                AgentState.actionCountThisJob.value += 1
+                val shortName = input.label.take(22).ifBlank { "field" }
+                updateStatus("Filling $shortName...")
+                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType}: Filling '$shortName'.")
+                fillElement(input, ans)
+                if (labelLow.contains("country") && !labelLow.contains("code")) {
+                    AgentState.awaitingCountryPickThisJob.value = true
+                }
+                return
+            }
         }
 
-        // 6. On Greenhouse / Lever forms, click "Enter manually" under required Resume/CV (never Cover Letter!)
-        // so the agent can paste plain-text resume without needing Chrome's system file picker.
+        // 7. On Greenhouse/Lever, click "Enter manually" under required Resume/CV (never Cover Letter!).
         if (!AgentState.resumeManualClickedThisJob.value && AgentState.rules.value.resumeText.isNotBlank()) {
-            val manualResumeBtn = findResumeEnterManuallyButton(root)
-            if (manualResumeBtn != null && manualResumeBtn.isEnabled && manualResumeBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            val manualResume = findResumeEnterManuallyButton(root)
+            if (manualResume != null) {
                 AgentState.resumeManualClickedThisJob.value = true
                 AgentState.actionCountThisJob.value += 1
-                AgentState.log("Opened Resume 'Enter manually' to paste your saved resume.")
-                lastActionAt = now
+                updateStatus("Opening Resume text box...")
+                AgentState.log("[${snapshot.portalLabel()}] Clicking Resume 'Enter manually' to paste resume.")
+                tapRawNode(manualResume)
                 return
             }
         }
 
-        // 7. Auto-answer unchecked Yes/No radio groups & screening toggles.
-        if (answerYesNoPrompts(root)) {
-            AgentState.actionCountThisJob.value += 1
-            lastActionAt = now
+        // 8. Answer unchecked Yes/No options matching candidate rules.
+        if (answerYesNoOptions(snapshot)) {
             return
         }
 
-        // 8. Click Submit (only when autoSubmit is enabled).
+        // 9. Prioritized action buttons (Submit -> Review -> Next/Continue/Chatbot -> Apply/Easy Apply).
         if (AgentState.autoSubmit.value) {
             val submitLabels = listOf(
                 "submit application",
                 "submit your application",
-                "save and apply",
                 "confirm and apply",
+                "save and apply",
+                "apply and submit",
                 "submit"
             )
-            if (clickButtonMatching(root, submitLabels)) {
-                AgentState.actionCountThisJob.value += 1
-                AgentState.log("Clicked Submit button for ${job?.company ?: "job"}.")
-                lastActionAt = now
-                return
+            val submitBtn = findBestButton(snapshot.buttons, submitLabels)
+            if (submitBtn != null) {
+                val key = "click:${snapshot.screenHash}:${submitBtn.label.lowercase(Locale.getDefault())}"
+                if (!AgentState.attemptedKeysThisJob.contains(key)) {
+                    AgentState.attemptedKeysThisJob.add(key)
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("Submitting...")
+                    AgentState.log("[${snapshot.portalLabel()}] Tapping '${submitBtn.label}'.")
+                    tapElement(submitBtn)
+                    return
+                }
             }
         }
 
-        // 9. Advance multi-step buttons & Naukri chatbot replies.
         val stepLabels = listOf(
             "review your application",
             "review",
@@ -158,149 +257,203 @@ class ApplyAccessibilityService : AccessibilityService() {
             "easy apply",
             "apply for this job",
             "apply on company site",
+            "apply on company website",
+            "quick apply",
             "apply now",
             "apply"
         )
-        if (clickButtonMatching(root, stepLabels)) {
-            AgentState.actionCountThisJob.value += 1
-            AgentState.log("Clicked Apply / Next step automatically.")
-            lastActionAt = now
+        val stepBtn = findBestButton(snapshot.buttons, stepLabels)
+        if (stepBtn != null) {
+            val key = "click:${snapshot.screenHash}:${stepBtn.label.lowercase(Locale.getDefault())}"
+            if (!AgentState.attemptedKeysThisJob.contains(key)) {
+                AgentState.attemptedKeysThisJob.add(key)
+                AgentState.actionCountThisJob.value += 1
+                updateStatus("Tapping ${stepBtn.label.take(18)}...")
+                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType} (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn) -> Tapping '${stepBtn.label}'.")
+                tapElement(stepBtn)
+                return
+            }
+        }
+
+        // 10. Optional Gemini Cloud AI reasoning for unfamiliar custom portals when AI Backend URL is configured.
+        val serverUrl = AgentState.rules.value.aiServerUrl.trim()
+        if (serverUrl.isNotBlank() && !aiInFlight && (snapshot.inputs.isNotEmpty() || snapshot.buttons.isNotEmpty())) {
+            val aiKey = "ai:${snapshot.screenHash}"
+            if (!AgentState.attemptedKeysThisJob.contains(aiKey)) {
+                AgentState.attemptedKeysThisJob.add(aiKey)
+                val snapshotJson = snapshot.toSafeJson()
+                val currentRules = AgentState.rules.value
+                aiInFlight = true
+                updateStatus("AI analyzing page...")
+                AgentState.log("[${snapshot.portalLabel()}] Asking AI agent to analyze ${snapshot.pageType} (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn)...")
+                aiExecutor.execute {
+                    val decision = AiDecisionClient.requestDecision(serverUrl, snapshotJson, currentRules)
+                    mainHandler.post {
+                        aiInFlight = false
+                        if (!AgentState.isRunning.value) return@post
+                        if (decision != null) {
+                            applyAiDecision(decision, snapshot, root)
+                        } else {
+                            AgentState.log("[${snapshot.portalLabel()}] AI server unavailable — using local analyzer.")
+                            tryScrollForward(root, snapshot, "No visible button — scrolling down...")
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        // 11. Smart scroll (ONLY as last resort, stops cleanly at bottom of page!).
+        if (AgentState.unchangedScrolls >= 2 || AgentState.scrollCountThisJob.value >= 10) {
+            stopWithStatus("Finished scan — review page")
+            AgentState.log("[${snapshot.portalLabel()}] Reached bottom or no actionable button left (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn).")
             return
         }
-
-        // 10. Scroll down up to 8 times on long Greenhouse/Lever/Workday application forms to reach Submit.
-        if (AgentState.scrollCountThisJob.value < 8) {
-            val scrollable = findScrollableNode(root)
-            if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
-                AgentState.scrollCountThisJob.value += 1
-                AgentState.actionCountThisJob.value += 1
-                AgentState.log("Scrolling down (${AgentState.scrollCountThisJob.value}/8) to fill & submit...")
-                lastActionAt = now
-            }
-        }
+        tryScrollForward(root, snapshot, "Scanning further down...")
     }
 
-    private fun containsSensitivePrompt(node: AccessibilityNodeInfo): Boolean {
-        if (node.isPassword) return true
-        val t = (node.text?.toString() ?: "").lowercase(Locale.getDefault())
-        if (
-            t.contains("enter otp") ||
-            t.contains("one-time password") ||
-            t.contains("verification code") ||
-            t.contains("verify you are human") ||
-            t.contains("captcha") ||
-            t.contains("sign in to apply") ||
-            t.contains("enter your password")
-        ) {
-            return true
-        }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            if (containsSensitivePrompt(child)) return true
-        }
-        return false
-    }
-
-    private fun resolveOwnLabel(node: AccessibilityNodeInfo): String {
-        val hintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            node.hintText?.toString()
-        } else {
-            null
-        }
-        return listOfNotNull(
-            hintVal,
-            node.contentDescription?.toString(),
-            node.viewIdResourceName
-        ).joinToString(" ").trim()
-    }
-
-    private fun resolveFallbackLabel(node: AccessibilityNodeInfo): String {
-        val parent = node.parent ?: return ""
-        // Find node's index in its parent and inspect ONLY the immediately preceding label
-        // (avoids merging unrelated side-by-side columns like Country * and Phone *).
-        var selfIdx = -1
-        for (i in 0 until parent.childCount) {
-            if (parent.getChild(i) == node) {
-                selfIdx = i
-                break
+    private fun applyAiDecision(decision: AiDecision, snapshot: PageSnapshot, root: AccessibilityNodeInfo) {
+        when (decision.action) {
+            "pause_login" -> {
+                AgentState.activeJob()?.let { AgentState.setJobStatus(it, JobStatus.PAUSED) }
+                stopWithStatus("Paused: ${decision.reason.take(28)}")
             }
-        }
-        if (selfIdx > 0) {
-            val prev = parent.getChild(selfIdx - 1)
-            val txt = prev?.text?.toString()?.trim().orEmpty()
-            if (txt.length in 2..90 && prev?.className?.toString() != "android.widget.EditText") {
-                return txt
+            "done_applied" -> {
+                AgentState.activeJob()?.let { AgentState.setJobStatus(it, JobStatus.APPLIED) }
+                AgentState.isRunning.value = false
+                updateStatus("Applied!")
+                AgentState.log("[AI] Marked Applied: ${decision.reason}")
+                mainHandler.postDelayed({ hideOverlay() }, 3000L)
             }
-        }
-        // Only if the parent is a tight single-field wrapper (<= 2 children), check its non-EditText child.
-        if (parent.childCount <= 2) {
-            for (i in 0 until parent.childCount) {
-                val sib = parent.getChild(i) ?: continue
-                if (sib != node && sib.className?.toString() != "android.widget.EditText") {
-                    val txt = sib.text?.toString()?.trim().orEmpty()
-                    if (txt.length in 2..90) return txt
+            "click" -> {
+                val target = snapshot.elements.firstOrNull { it.id == decision.elementId }
+                if (target != null && !isDangerousLabel(target.label)) {
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("AI: ${target.label.take(18)}")
+                    AgentState.log("[AI] Clicking '${target.label}' (${decision.reason})")
+                    tapElement(target)
                 }
             }
+            "fill" -> {
+                val target = snapshot.inputs.firstOrNull { it.id == decision.elementId }
+                if (target != null && decision.value.isNotBlank()) {
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("AI: Filling ${target.label.take(16)}")
+                    AgentState.log("[AI] Filling '${target.label}' (${decision.reason})")
+                    fillElement(target, decision.value)
+                }
+            }
+            "scroll_down" -> tryScrollForward(root, snapshot, "AI: Scrolling down...")
+            else -> updateStatus("AI: Waiting...")
         }
-        return ""
+    }
+
+    private fun isDangerousLabel(label: String): Boolean {
+        val l = label.lowercase(Locale.getDefault())
+        return l.contains("delete") || l.contains("sign out") || l.contains("log out") || l.contains("withdraw") || l.contains("uninstall")
+    }
+
+    private fun findBestButton(buttons: List<PageElement>, orderedTargets: List<String>): PageElement? {
+        for (target in orderedTargets) {
+            // Exact match first (highest precision)
+            val exact = buttons.firstOrNull { it.label.trim().equals(target, ignoreCase = true) }
+            if (exact != null) return exact
+        }
+        for (target in orderedTargets) {
+            if (target.length < 5) continue
+            val partial = buttons.firstOrNull { it.label.lowercase(Locale.getDefault()).contains(target) }
+            if (partial != null) return partial
+        }
+        return null
+    }
+
+    private fun tapElement(el: PageElement): Boolean {
+        val target = el.clickableTarget
+        if (target != null && target.isEnabled) {
+            val clicked = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            if (clicked) return true
+        }
+        return dispatchTapAtBounds(el.bounds)
+    }
+
+    private fun tapRawNode(node: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = node
+        repeat(4) {
+            if (cur != null && cur!!.isClickable && cur!!.isEnabled) {
+                if (runCatching { cur!!.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)) {
+                    return true
+                }
+            }
+            cur = cur?.parent
+        }
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        return dispatchTapAtBounds(r)
+    }
+
+    private fun dispatchTapAtBounds(rect: Rect): Boolean {
+        if (rect.width() <= 0 || rect.height() <= 0) return false
+        val cx = rect.exactCenterX().coerceAtLeast(1f)
+        val cy = rect.exactCenterY().coerceAtLeast(1f)
+        val path = Path().apply { moveTo(cx, cy) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 90L))
+            .build()
+        return runCatching { dispatchGesture(gesture, null, null) }.getOrDefault(false)
+    }
+
+    private fun fillElement(el: PageElement, value: String) {
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        val ok = runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+        if (!ok) {
+            // Focus first via tap, then retry ACTION_SET_TEXT for WebView / React inputs.
+            tapElement(el)
+            mainHandler.postDelayed({
+                runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+            }, 250L)
+        }
     }
 
     private fun shouldRepairMisfilledValue(labelLow: String, existing: String, desired: String): Boolean {
         if (existing.isEmpty() || existing == desired) return false
         val fullNameLow = AgentState.rules.value.fullName.lowercase(Locale.getDefault())
         val existingLow = existing.lowercase(Locale.getDefault())
-        // Fix First/Preferred First/Last Name if previously filled with the full name.
         if ((labelLow.contains("first name") || labelLow.contains("preferred first") || labelLow.contains("last name")) &&
             existingLow == fullNameLow
         ) {
             return true
         }
-        // Fix Country field if a phone number (+91-9585...) was accidentally typed into it.
         if (labelLow.contains("country") && !labelLow.contains("code") && existing.any { it.isDigit() }) {
             return true
         }
         return false
     }
 
-    private fun fillAndRepairInputs(node: AccessibilityNodeInfo): Int {
-        var count = 0
-        if (node.className?.toString() == "android.widget.EditText" && node.isEditable) {
-            val existing = node.text?.toString()?.trim().orEmpty()
-            val ownLabel = resolveOwnLabel(node)
-            var effectiveLabel = ownLabel
-            var ans = AgentState.answerForHint(ownLabel)
-            if (ans.isBlank()) {
-                val fb = resolveFallbackLabel(node)
-                if (fb.isNotBlank()) {
-                    effectiveLabel = "$ownLabel $fb".trim()
-                    ans = AgentState.answerForHint(fb)
-                }
-            }
-            val labelLow = effectiveLabel.lowercase(Locale.getDefault())
-
-            if (ans.isNotBlank() && (existing.isEmpty() || shouldRepairMisfilledValue(labelLow, existing, ans))) {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ans)
-                }
-                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    count++
-                    if (labelLow.contains("country") && !labelLow.contains("code")) {
-                        AgentState.awaitingCountryPickThisJob.value = true
-                    }
-                }
+    private fun answerYesNoOptions(snapshot: PageSnapshot): Boolean {
+        val contextJoined = snapshot.headings.joinToString(" ").lowercase(Locale.getDefault())
+        val choice = AgentState.yesNoPreferenceForQuestion(contextJoined) ?: return false
+        val unchecked = snapshot.options.firstOrNull {
+            !it.checked && it.label.trim().equals(choice, ignoreCase = true)
+        }
+        if (unchecked != null) {
+            val key = "opt:${snapshot.screenHash}:${unchecked.id}"
+            if (!AgentState.attemptedKeysThisJob.contains(key)) {
+                AgentState.attemptedKeysThisJob.add(key)
+                AgentState.actionCountThisJob.value += 1
+                updateStatus("Selecting '$choice'...")
+                AgentState.log("[${snapshot.portalLabel()}] Selected '$choice' for screening question.")
+                tapElement(unchecked)
+                return true
             }
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            count += fillAndRepairInputs(child)
-        }
-        return count
+        return false
     }
 
     private fun findResumeEnterManuallyButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var inResumeSection = false
         var found: AccessibilityNodeInfo? = null
-
         fun walk(node: AccessibilityNodeInfo) {
             if (found != null) return
             val txt = (node.text?.toString() ?: node.contentDescription?.toString() ?: "")
@@ -311,7 +464,7 @@ class ApplyAccessibilityService : AccessibilityService() {
             } else if (txt.startsWith("cover letter")) {
                 inResumeSection = false
             }
-            if (inResumeSection && txt == "enter manually" && node.isClickable) {
+            if (inResumeSection && txt == "enter manually") {
                 found = node
                 return
             }
@@ -321,93 +474,22 @@ class ApplyAccessibilityService : AccessibilityService() {
                 if (found != null) return
             }
         }
-
         walk(root)
         return found
     }
 
-    private fun findClickableOptionContaining(node: AccessibilityNodeInfo, phrases: List<String>): AccessibilityNodeInfo? {
-        val text = (node.text?.toString() ?: "").trim().lowercase(Locale.getDefault())
-        val desc = (node.contentDescription?.toString() ?: "").trim().lowercase(Locale.getDefault())
-        if (node.isClickable && node.className?.toString() != "android.widget.EditText") {
-            if (phrases.any { text == it || text.startsWith(it) || desc == it }) {
-                return node
-            }
+    private fun tryScrollForward(root: AccessibilityNodeInfo, snapshot: PageSnapshot, status: String) {
+        val scrollable = findScrollableNode(root)
+        if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+            AgentState.scrollCountThisJob.value += 1
+            AgentState.unchangedScrolls += 1
+            AgentState.actionCountThisJob.value += 1
+            updateStatus(status)
+            AgentState.log("[${snapshot.portalLabel()}] Scrolled (${AgentState.scrollCountThisJob.value}/10) — ${snapshot.inputs.size} in, ${snapshot.buttons.size} btn visible.")
+        } else {
+            AgentState.unchangedScrolls += 2
+            updateStatus("No scroll left — check page")
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val hit = findClickableOptionContaining(child, phrases)
-            if (hit != null) return hit
-        }
-        return null
-    }
-
-    private fun answerYesNoPrompts(node: AccessibilityNodeInfo): Boolean {
-        if (node.childCount in 2..6) {
-            var hasYes = false
-            var hasNo = false
-            var yesNode: AccessibilityNodeInfo? = null
-            var noNode: AccessibilityNodeInfo? = null
-            var alreadyChecked = false
-            val contextTexts = mutableListOf<String>()
-
-            for (i in 0 until node.childCount) {
-                val c = node.getChild(i) ?: continue
-                val t = (c.text?.toString() ?: c.contentDescription?.toString() ?: "").trim()
-                val low = t.lowercase(Locale.getDefault())
-                if (c.isChecked) alreadyChecked = true
-                if (low == "yes" && c.isClickable) {
-                    hasYes = true
-                    yesNode = c
-                } else if (low == "no" && c.isClickable) {
-                    hasNo = true
-                    noNode = c
-                } else if (t.length in 4..180) {
-                    contextTexts.add(t)
-                }
-            }
-
-            if (hasYes && hasNo && !alreadyChecked) {
-                val qContext = contextTexts.joinToString(" ") + " " + resolveFallbackLabel(node)
-                val choice = AgentState.yesNoPreferenceForQuestion(qContext)
-                val target = if (choice == "Yes") yesNode else if (choice == "No") noNode else null
-                if (target != null && target.isEnabled && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    AgentState.log("Auto-selected '$choice' for screening question.")
-                    return true
-                }
-            }
-        }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            if (answerYesNoPrompts(child)) return true
-        }
-        return false
-    }
-
-    private fun clickButtonMatching(node: AccessibilityNodeInfo, labels: List<String>): Boolean {
-        for (target in labels) {
-            val matched = findClickableByLabel(node, target)
-            if (matched != null && matched.isEnabled) {
-                return matched.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-        }
-        return false
-    }
-
-    private fun findClickableByLabel(node: AccessibilityNodeInfo, targetLower: String): AccessibilityNodeInfo? {
-        val text = (node.text?.toString() ?: "").trim().lowercase(Locale.getDefault())
-        val desc = (node.contentDescription?.toString() ?: "").trim().lowercase(Locale.getDefault())
-        val exactMatch = text == targetLower || desc == targetLower
-        val containsMatch = targetLower.length > 5 && (text.contains(targetLower) || desc.contains(targetLower))
-        if ((exactMatch || containsMatch) && node.isClickable) {
-            return node
-        }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val hit = findClickableByLabel(child, targetLower)
-            if (hit != null) return hit
-        }
-        return null
     }
 
     private fun findScrollableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -420,23 +502,86 @@ class ApplyAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun hasAnyText(node: AccessibilityNodeInfo, phrases: List<String>): Boolean {
-        val t = (node.text?.toString() ?: "").lowercase(Locale.getDefault())
-        if (phrases.any { t.contains(it) }) return true
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            if (hasAnyText(child, phrases)) return true
-        }
-        return false
+    private fun stopWithStatus(msg: String) {
+        AgentState.stopAgent(msg)
+        updateStatus(msg)
+        mainHandler.postDelayed({ hideOverlay() }, 3200L)
     }
 
-    private fun hasExactText(node: AccessibilityNodeInfo, phrases: List<String>): Boolean {
-        val t = (node.text?.toString() ?: "").trim().lowercase(Locale.getDefault())
-        if (phrases.any { t == it }) return true
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            if (hasExactText(child, phrases)) return true
+    private fun updateStatus(msg: String) {
+        AgentState.liveStatusText.value = msg
+        mainHandler.post { overlayText?.text = msg }
+    }
+
+    private fun showOverlay(initialText: String) {
+        mainHandler.post {
+            val wm = windowManager ?: return@post
+            if (overlayView != null) {
+                overlayText?.text = initialText
+                return@post
+            }
+            runCatching {
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(8), dp(10), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#E60F172A"))
+                        cornerRadius = dp(24).toFloat()
+                    }
+                }
+                val label = TextView(this).apply {
+                    text = initialText
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 1
+                    setPadding(0, 0, dp(10), 0)
+                }
+                val stopBtn = TextView(this).apply {
+                    text = "Stop"
+                    setTextColor(Color.parseColor("#FCA5A5"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(6), dp(2), dp(4), dp(2))
+                    setOnClickListener {
+                        AgentState.stopAgent("Stopped from floating pill.")
+                        hideOverlay()
+                    }
+                }
+                container.addView(label)
+                container.addView(stopBtn)
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.BOTTOM or Gravity.END
+                    x = dp(16)
+                    y = dp(96)
+                }
+                wm.addView(container, params)
+                overlayView = container
+                overlayText = label
+            }
         }
-        return false
+    }
+
+    private fun hideOverlay() {
+        mainHandler.post {
+            val view = overlayView ?: return@post
+            runCatching { windowManager?.removeView(view) }
+            overlayView = null
+            overlayText = null
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
     }
 }

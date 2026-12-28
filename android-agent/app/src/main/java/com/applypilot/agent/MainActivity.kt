@@ -536,6 +536,12 @@ private fun ApprovedTab(
                         fontSize = 12.sp,
                         color = SlateMuted
                     )
+                    Text(
+                        "Agent: ${AgentState.liveStatusText.value}",
+                        fontSize = 11.sp,
+                        color = BrandBlue,
+                        fontWeight = FontWeight.Medium
+                    )
                     if (!connected) {
                         Button(onClick = onEnableAccessibility, modifier = Modifier.fillMaxWidth()) {
                             Text("Enable Accessibility Permission")
@@ -671,6 +677,7 @@ private fun RulesTab(
     var city by remember(initialRules) { mutableStateOf(initialRules.currentLocation) }
     var skills by remember(initialRules) { mutableStateOf(initialRules.skills) }
     var linkedin by remember(initialRules) { mutableStateOf(initialRules.linkedinUrl) }
+    var aiServerUrl by remember(initialRules) { mutableStateOf(initialRules.aiServerUrl) }
     var resumeText by remember(initialRules) { mutableStateOf(initialRules.resumeText) }
     var relocate by remember(initialRules) { mutableStateOf(initialRules.willingToRelocate) }
     var sponsorship by remember(initialRules) { mutableStateOf(initialRules.requiresSponsorship) }
@@ -712,6 +719,15 @@ private fun RulesTab(
                     OutlinedTextField(value = skills, onValueChange = { skills = it }, label = { Text("Skills") }, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = linkedin, onValueChange = { linkedin = it }, label = { Text("LinkedIn URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(
+                        value = aiServerUrl,
+                        onValueChange = { aiServerUrl = it },
+                        label = { Text("AI Backend URL (optional)") },
+                        placeholder = { Text("https://your-applypilot-server.example.com") },
+                        supportingText = { Text("Built-in smart Page Analyzer runs offline automatically. Optional: add a deployed ApplyPilot server for Gemini reasoning on unfamiliar custom forms.") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
                         value = resumeText,
                         onValueChange = { resumeText = it },
                         label = { Text("Plain-Text Resume (for Enter manually)") },
@@ -747,6 +763,7 @@ private fun RulesTab(
                                     currentLocation = city.trim(),
                                     skills = skills.trim(),
                                     linkedinUrl = linkedin.trim(),
+                                    aiServerUrl = aiServerUrl.trim(),
                                     resumeText = resumeText.trim(),
                                     willingToRelocate = relocate,
                                     requiresSponsorship = sponsorship

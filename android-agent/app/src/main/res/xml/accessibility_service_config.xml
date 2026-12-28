@@ -3,7 +3,8 @@
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_service_description"
-    android:notificationTimeout="350"
+    android:notificationTimeout="300"
     android:packageNames="naukriApp.appModules.login,com.linkedin.android,com.indeed.android.jobsearch,com.android.chrome" />

@@ -12,8 +12,8 @@ android {
         applicationId = "com.applypilot.agent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 100
+        versionName = "3.0.0"
     }
 
     buildTypes {
