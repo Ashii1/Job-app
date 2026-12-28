@@ -241,10 +241,17 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                 onToggleAutoSubmit = { AgentState.setAutoSubmit(it) },
                 onEnableAccessibility = onOpenAccessibilitySettings,
                 onLaunchJob = { job ->
-                    AgentState.armJob(job)
+                    AgentState.armJob(job, enableQueue = false)
                     val ok = AppLauncher.openJobInSourceApp(context, job)
                     if (!ok) {
                         AgentState.stopAgent("Could not open ${job.targetAppLabel()} for ${job.company}.")
+                    }
+                },
+                onLaunchQueue = { firstJob ->
+                    AgentState.armJob(firstJob, enableQueue = true)
+                    val ok = AppLauncher.openJobInSourceApp(context, firstJob)
+                    if (!ok) {
+                        AgentState.stopAgent("Could not open ${firstJob.targetAppLabel()} for ${firstJob.company}.")
                     }
                 },
                 onStopAgent = { AgentState.stopAgent("Agent paused by user.") },
@@ -498,6 +505,7 @@ private fun ApprovedTab(
     onToggleAutoSubmit: (Boolean) -> Unit,
     onEnableAccessibility: () -> Unit,
     onLaunchJob: (JobItem) -> Unit,
+    onLaunchQueue: (JobItem) -> Unit,
     onStopAgent: () -> Unit,
     onMarkApplied: (JobItem) -> Unit,
     onRemoveJob: (JobItem) -> Unit,
@@ -506,6 +514,7 @@ private fun ApprovedTab(
     val nextReady = approvedJobs.firstOrNull {
         it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED
     }
+    val readyCount = approvedJobs.count { it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED }
     val appliedTotal = approvedJobs.count { it.status.value == JobStatus.APPLIED }
 
     LazyColumn(
@@ -548,10 +557,13 @@ private fun ApprovedTab(
                         }
                     } else if (nextReady != null) {
                         Button(
-                            onClick = { onLaunchJob(nextReady) },
+                            onClick = { onLaunchQueue(nextReady) },
                             modifier = Modifier.fillMaxWidth().height(48.dp)
                         ) {
-                            Text("Apply Next in ${nextReady.targetAppLabel()}")
+                            Text(
+                                if (readyCount > 1) "Start Auto-Apply Queue ($readyCount jobs)"
+                                else "Open & Auto-Apply (${nextReady.targetAppLabel()})"
+                            )
                         }
                     }
                 }

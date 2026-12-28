@@ -105,6 +105,7 @@ object AgentState {
 
     val isServiceConnected = mutableStateOf(false)
     val isRunning = mutableStateOf(false)
+    val queueMode = mutableStateOf(false)
     val autoSubmit = mutableStateOf(true)
     val rules = mutableStateOf(CandidateRules())
     val activeJobId = mutableStateOf<String?>(null)
@@ -294,7 +295,27 @@ object AgentState {
         return count
     }
 
-    fun armJob(job: JobItem) {
+    fun nextApprovedJob(excludeId: String? = null): JobItem? {
+        return jobs.firstOrNull { it.status.value == JobStatus.APPROVED && it.id != excludeId }
+    }
+
+    fun isPlaceholderValue(value: String): Boolean {
+        val v = value.trim().lowercase(Locale.getDefault())
+        return v.isEmpty() ||
+            v == "select" ||
+            v == "select..." ||
+            v == "select an option" ||
+            v == "choose..." ||
+            v == "choose an option" ||
+            v == "please select" ||
+            v == "type here" ||
+            v == "enter value" ||
+            v == "none" ||
+            v == "--"
+    }
+
+    fun armJob(job: JobItem, enableQueue: Boolean = false) {
+        if (enableQueue) queueMode.value = true
         activeJobId.value = job.id
         actionCountThisJob.value = 0
         scrollCountThisJob.value = 0
@@ -304,15 +325,21 @@ object AgentState {
         unchangedScrolls = 0
         loadingWaits = 0
         attemptedKeysThisJob.clear()
-        liveStatusText.value = "Opening ${job.targetAppLabel()}..."
+        val remaining = jobs.count { it.status.value == JobStatus.APPROVED && it.id != job.id }
+        liveStatusText.value = if (queueMode.value && remaining > 0) {
+            "Opening ${job.company} (+$remaining queued)..."
+        } else {
+            "Opening ${job.targetAppLabel()}..."
+        }
         job.status.value = JobStatus.APPLYING
         isRunning.value = true
         persistJobs()
-        log("Armed AI Agent for ${job.company} (${job.targetAppLabel()}).")
+        log("Armed AI Agent for ${job.company} (${job.targetAppLabel()})${if (queueMode.value) " [Queue Mode]" else ""}.")
     }
 
     fun stopAgent(reason: String? = null) {
         isRunning.value = false
+        queueMode.value = false
         if (!reason.isNullOrBlank()) liveStatusText.value = reason.take(42)
         val current = activeJob()
         if (current != null && current.status.value == JobStatus.APPLYING) {

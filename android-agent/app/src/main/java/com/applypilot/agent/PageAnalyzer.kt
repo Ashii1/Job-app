@@ -47,6 +47,10 @@ data class PageSnapshot(
         packageName.contains("naukri") -> "Naukri"
         packageName.contains("indeed") -> "Indeed"
         packageName.contains("chrome") -> "Chrome"
+        packageName.contains("sbrowser") -> "Samsung Browser"
+        packageName.contains("brave") -> "Brave"
+        packageName.contains("emmx") || packageName.contains("edge") -> "Edge"
+        packageName.contains("firefox") || packageName.contains("mozilla") -> "Firefox"
         else -> "Portal"
     }
 
@@ -299,7 +303,14 @@ object PageAnalyzer {
         if (inputCount >= 2 || hasSubmitOrResume) return PageType.APPLICATION_FORM
 
         val hasApplyBtn = buttonLabelsLow.any {
-            it == "easy apply" || it == "apply now" || it == "apply" || it.contains("apply on company") || it.contains("quick apply")
+            it == "easy apply" ||
+                it == "apply now" ||
+                it == "apply" ||
+                it == "easily apply" ||
+                it.contains("apply on company") ||
+                it.contains("apply externally") ||
+                it.contains("quick apply") ||
+                it.contains("easy apply")
         }
         if (hasApplyBtn) return PageType.JOB_DETAIL
 
@@ -323,23 +334,31 @@ object PageAnalyzer {
             "apply",
             "apply now",
             "easy apply",
+            "easily apply",
             "quick apply",
+            "apply externally",
             "apply on company site",
             "apply on company website",
+            "apply for this job",
             "next",
             "next question",
             "continue",
             "continue to apply",
+            "continue to application",
             "save and continue",
+            "save & continue",
             "review",
+            "review application",
             "review your application",
             "submit",
             "submit application",
             "submit your application",
+            "send application",
             "confirm and apply",
             "save and apply",
+            "save & apply",
+            "apply and submit",
             "send",
-            "save",
             "done",
             "enter manually",
             "accept all",

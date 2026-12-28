@@ -2,6 +2,9 @@ package com.applypilot.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -73,20 +76,35 @@ class ApplyAccessibilityService : AccessibilityService() {
             hideOverlay()
             return
         }
+        if (isIgnoredSystemPackage(pkg)) return
         val now = System.currentTimeMillis()
-        if (now - lastTickAt >= 700L) {
+        if (now - lastTickAt >= 650L) {
             runAgentCycle()
         }
+    }
+
+    private fun isIgnoredSystemPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return true
+        val p = pkg.lowercase(Locale.getDefault())
+        return p == applicationContext.packageName.lowercase(Locale.getDefault()) ||
+            p == "com.android.systemui" ||
+            p.contains("launcher") ||
+            p.contains("inputmethod") ||
+            p.contains("honeyboard") ||
+            p.contains("gboard") ||
+            p.contains("swiftkey") ||
+            p.contains("permissioncontroller")
     }
 
     private fun runAgentCycle() {
         if (!AgentState.isRunning.value || aiInFlight) return
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString().orEmpty()
-        if (pkg.isBlank() || pkg == applicationContext.packageName) {
+        if (pkg == applicationContext.packageName) {
             hideOverlay()
             return
         }
+        if (isIgnoredSystemPackage(pkg)) return
 
         lastTickAt = System.currentTimeMillis()
         val job = AgentState.activeJob()
@@ -130,10 +148,8 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (job != null && job.status.value != JobStatus.APPLIED) {
                 AgentState.setJobStatus(job, JobStatus.APPLIED)
             }
-            AgentState.isRunning.value = false
-            updateStatus("Applied!")
             AgentState.log("[${snapshot.portalLabel()}] Confirmation detected — marked ${job?.company ?: "job"} as Applied!")
-            mainHandler.postDelayed({ hideOverlay() }, 3000L)
+            advanceOrStop("Applied to ${job?.company ?: "job"}!", 2000L, job?.id)
             return
         }
 
@@ -142,10 +158,8 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (job != null && job.status.value != JobStatus.APPLIED) {
                 AgentState.setJobStatus(job, JobStatus.ALREADY_APPLIED)
             }
-            AgentState.isRunning.value = false
-            updateStatus("Already applied")
             AgentState.log("[${snapshot.portalLabel()}] Already applied to ${job?.company ?: "job"} — skipped.")
-            mainHandler.postDelayed({ hideOverlay() }, 2500L)
+            advanceOrStop("Already applied — next...", 1600L, job?.id)
             return
         }
 
@@ -187,7 +201,8 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (AgentState.attemptedKeysThisJob.contains(attemptKey)) continue
 
             val needsRepair = shouldRepairMisfilledValue(labelLow, input.currentValue, ans)
-            if (input.currentValue.isBlank() || needsRepair) {
+            val isEmptyOrPlaceholder = AgentState.isPlaceholderValue(input.currentValue)
+            if (isEmptyOrPlaceholder || needsRepair) {
                 AgentState.attemptedKeysThisJob.add(attemptKey)
                 AgentState.actionCountThisJob.value += 1
                 val shortName = input.label.take(22).ifBlank { "field" }
@@ -219,17 +234,62 @@ class ApplyAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 9. Prioritized action buttons (Submit -> Review -> Next/Continue/Chatbot -> Apply/Easy Apply).
+        // 9. Prioritized action buttons — NEVER click Save / Bookmark / Follow / Share!
+        val applyLabels = listOf(
+            "easy apply",
+            "easily apply",
+            "apply for this job",
+            "apply on company site",
+            "apply on company website",
+            "apply externally",
+            "quick apply",
+            "apply now",
+            "apply"
+        )
+        val submitLabels = listOf(
+            "submit application",
+            "submit your application",
+            "send application",
+            "confirm and apply",
+            "save and apply",
+            "save & apply",
+            "apply and submit",
+            "submit"
+        )
+        val formStepLabels = listOf(
+            "review your application",
+            "review application",
+            "review",
+            "save and continue",
+            "save & continue",
+            "continue to application",
+            "continue to apply",
+            "continue",
+            "next question",
+            "next",
+            "send",
+            "done"
+        )
+
+        val safeButtons = snapshot.buttons.filterNot { isNonApplyButton(it.label) }
+
+        if (snapshot.pageType == PageType.JOB_DETAIL) {
+            val applyBtn = findBestButton(safeButtons, applyLabels)
+            if (applyBtn != null) {
+                val key = "click:${snapshot.screenHash}:${applyBtn.label.lowercase(Locale.getDefault())}"
+                if (!AgentState.attemptedKeysThisJob.contains(key)) {
+                    AgentState.attemptedKeysThisJob.add(key)
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("Tapping ${applyBtn.label.take(18)}...")
+                    AgentState.log("[${snapshot.portalLabel()}] JOB_DETAIL -> Tapping '${applyBtn.label}'.")
+                    tapElement(applyBtn)
+                    return
+                }
+            }
+        }
+
         if (AgentState.autoSubmit.value) {
-            val submitLabels = listOf(
-                "submit application",
-                "submit your application",
-                "confirm and apply",
-                "save and apply",
-                "apply and submit",
-                "submit"
-            )
-            val submitBtn = findBestButton(snapshot.buttons, submitLabels)
+            val submitBtn = findBestButton(safeButtons, submitLabels)
             if (submitBtn != null) {
                 val key = "click:${snapshot.screenHash}:${submitBtn.label.lowercase(Locale.getDefault())}"
                 if (!AgentState.attemptedKeysThisJob.contains(key)) {
@@ -243,33 +303,19 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        val stepLabels = listOf(
-            "review your application",
-            "review",
-            "save and continue",
-            "continue to apply",
-            "continue",
-            "next question",
-            "next",
-            "send",
-            "save",
-            "done",
-            "easy apply",
-            "apply for this job",
-            "apply on company site",
-            "apply on company website",
-            "quick apply",
-            "apply now",
-            "apply"
-        )
-        val stepBtn = findBestButton(snapshot.buttons, stepLabels)
+        val orderedStepTargets = if (snapshot.pageType == PageType.APPLICATION_FORM) {
+            formStepLabels + applyLabels
+        } else {
+            applyLabels + formStepLabels
+        }
+        val stepBtn = findBestButton(safeButtons, orderedStepTargets)
         if (stepBtn != null) {
             val key = "click:${snapshot.screenHash}:${stepBtn.label.lowercase(Locale.getDefault())}"
             if (!AgentState.attemptedKeysThisJob.contains(key)) {
                 AgentState.attemptedKeysThisJob.add(key)
                 AgentState.actionCountThisJob.value += 1
                 updateStatus("Tapping ${stepBtn.label.take(18)}...")
-                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType} (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn) -> Tapping '${stepBtn.label}'.")
+                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType} (${snapshot.inputs.size} in, ${safeButtons.size} btn) -> Tapping '${stepBtn.label}'.")
                 tapElement(stepBtn)
                 return
             }
@@ -303,10 +349,15 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 11. Smart scroll (ONLY as last resort, stops cleanly at bottom of page!).
-        if (AgentState.unchangedScrolls >= 2 || AgentState.scrollCountThisJob.value >= 10) {
-            stopWithStatus("Finished scan — review page")
+        // 11. Smart scroll (ONLY as last resort, stops cleanly at bottom of page and auto-advances in queue mode!).
+        if (AgentState.unchangedScrolls >= 3 || AgentState.scrollCountThisJob.value >= 12) {
             AgentState.log("[${snapshot.portalLabel()}] Reached bottom or no actionable button left (${snapshot.inputs.size} in, ${snapshot.buttons.size} btn).")
+            if (AgentState.queueMode.value) {
+                job?.let { AgentState.setJobStatus(it, JobStatus.PAUSED) }
+                advanceOrStop("Paused — moving to next...", 1800L, job?.id)
+            } else {
+                stopWithStatus("Finished scan — review page")
+            }
             return
         }
         tryScrollForward(root, snapshot, "Scanning further down...")
@@ -348,9 +399,24 @@ class ApplyAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isNonApplyButton(label: String): Boolean {
+        val l = label.trim().lowercase(Locale.getDefault())
+        return l == "save" ||
+            l == "saved" ||
+            l == "bookmark" ||
+            l == "follow" ||
+            l == "following" ||
+            l == "share" ||
+            l == "report" ||
+            l == "more" ||
+            l.contains("save job") ||
+            l.contains("unsave") ||
+            isDangerousLabel(l)
+    }
+
     private fun isDangerousLabel(label: String): Boolean {
         val l = label.lowercase(Locale.getDefault())
-        return l.contains("delete") || l.contains("sign out") || l.contains("log out") || l.contains("withdraw") || l.contains("uninstall")
+        return l.contains("delete") || l.contains("sign out") || l.contains("log out") || l.contains("withdraw") || l.contains("uninstall") || l.contains("unsubscribe")
     }
 
     private fun findBestButton(buttons: List<PageElement>, orderedTargets: List<String>): PageElement? {
@@ -406,14 +472,33 @@ class ApplyAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         }
+        runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
         val ok = runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
         if (!ok) {
-            // Focus first via tap, then retry ACTION_SET_TEXT for WebView / React inputs.
+            // Focus via tap, then retry ACTION_SET_TEXT, and finally clipboard ACTION_PASTE for stubborn WebViews.
             tapElement(el)
             mainHandler.postDelayed({
-                runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
-            }, 250L)
+                val retried = runCatching { el.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+                if (!retried) {
+                    pasteViaClipboard(el.node, value)
+                }
+            }, 220L)
         }
+    }
+
+    private fun pasteViaClipboard(node: AccessibilityNodeInfo, value: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val previous = runCatching { cm.primaryClip }.getOrNull()
+        runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText("applypilot_field", value))
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
+        mainHandler.postDelayed({
+            if (previous != null) {
+                runCatching { cm.setPrimaryClip(previous) }
+            }
+        }, 500L)
     }
 
     private fun shouldRepairMisfilledValue(labelLow: String, existing: String, desired: String): Boolean {
@@ -480,16 +565,34 @@ class ApplyAccessibilityService : AccessibilityService() {
 
     private fun tryScrollForward(root: AccessibilityNodeInfo, snapshot: PageSnapshot, status: String) {
         val scrollable = findScrollableNode(root)
-        if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+        val scrolledNode = scrollable != null &&
+            runCatching { scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) }.getOrDefault(false)
+        val swiped = if (!scrolledNode) dispatchSwipeUpGesture() else true
+        if (scrolledNode || swiped) {
             AgentState.scrollCountThisJob.value += 1
             AgentState.unchangedScrolls += 1
             AgentState.actionCountThisJob.value += 1
             updateStatus(status)
-            AgentState.log("[${snapshot.portalLabel()}] Scrolled (${AgentState.scrollCountThisJob.value}/10) — ${snapshot.inputs.size} in, ${snapshot.buttons.size} btn visible.")
+            AgentState.log("[${snapshot.portalLabel()}] ${if (scrolledNode) "Scrolled" else "Swiped"} (${AgentState.scrollCountThisJob.value}/12) — ${snapshot.inputs.size} in, ${snapshot.buttons.size} btn visible.")
         } else {
             AgentState.unchangedScrolls += 2
             updateStatus("No scroll left — check page")
         }
+    }
+
+    private fun dispatchSwipeUpGesture(): Boolean {
+        val metrics = resources.displayMetrics
+        val cx = metrics.widthPixels * 0.5f
+        val startY = metrics.heightPixels * 0.76f
+        val endY = metrics.heightPixels * 0.28f
+        val path = Path().apply {
+            moveTo(cx, startY)
+            lineTo(cx, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
+            .build()
+        return runCatching { dispatchGesture(gesture, null, null) }.getOrDefault(false)
     }
 
     private fun findScrollableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -500,6 +603,36 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (hit != null) return hit
         }
         return null
+    }
+
+    private fun advanceOrStop(statusMsg: String, delayMs: Long, completedJobId: String?) {
+        if (AgentState.queueMode.value) {
+            val next = AgentState.nextApprovedJob(completedJobId)
+            if (next != null) {
+                AgentState.isRunning.value = false
+                updateStatus("$statusMsg Next: ${next.company.take(14)}")
+                mainHandler.postDelayed({
+                    if (!AgentState.queueMode.value) return@postDelayed
+                    AgentState.armJob(next, enableQueue = true)
+                    val launched = AppLauncher.openJobInSourceApp(this, next)
+                    if (!launched) {
+                        AgentState.setJobStatus(next, JobStatus.PAUSED)
+                        advanceOrStop("Skip ${next.company}...", 800L, next.id)
+                    }
+                }, delayMs)
+                return
+            } else {
+                AgentState.queueMode.value = false
+                AgentState.isRunning.value = false
+                updateStatus("Queue complete!")
+                AgentState.log("Finished all approved jobs in queue.")
+                mainHandler.postDelayed({ hideOverlay() }, 3000L)
+                return
+            }
+        }
+        AgentState.isRunning.value = false
+        updateStatus(statusMsg)
+        mainHandler.postDelayed({ hideOverlay() }, 3000L)
     }
 
     private fun stopWithStatus(msg: String) {
@@ -537,17 +670,34 @@ class ApplyAccessibilityService : AccessibilityService() {
                     maxLines = 1
                     setPadding(0, 0, dp(10), 0)
                 }
+                val skipBtn = TextView(this).apply {
+                    text = "Skip"
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(4), dp(2), dp(8), dp(2))
+                    setOnClickListener {
+                        val current = AgentState.activeJob()
+                        if (current != null) AgentState.setJobStatus(current, JobStatus.PAUSED)
+                        if (AgentState.queueMode.value) {
+                            advanceOrStop("Skipped...", 500L, current?.id)
+                        } else {
+                            AgentState.stopAgent("Skipped job.")
+                            hideOverlay()
+                        }
+                    }
+                }
                 val stopBtn = TextView(this).apply {
                     text = "Stop"
                     setTextColor(Color.parseColor("#FCA5A5"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(6), dp(2), dp(4), dp(2))
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
                     setOnClickListener {
                         AgentState.stopAgent("Stopped from floating pill.")
                         hideOverlay()
                     }
                 }
                 container.addView(label)
+                container.addView(skipBtn)
                 container.addView(stopBtn)
 
                 val params = WindowManager.LayoutParams(
