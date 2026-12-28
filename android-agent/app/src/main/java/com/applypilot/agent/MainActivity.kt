@@ -469,7 +469,11 @@ private fun AgentTabView(
                     }
 
                     Text(
-                        "Status: ${AgentState.liveStatusText.value} · $syncStatus",
+                        if (aiLive && rules.syncToken.trim().length < 24) {
+                            "Status: ${AgentState.liveStatusText.value} · Add Sync Token for Web Sync"
+                        } else {
+                            "Status: ${AgentState.liveStatusText.value} · $syncStatus"
+                        },
                         fontSize = 11.sp,
                         color = SlateMuted
                     )

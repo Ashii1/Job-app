@@ -31,6 +31,8 @@ class ApplyAccessibilityService : AccessibilityService() {
     private var aiInFlight = false
     private var lastTickAt = 0L
     private var lastSyncPushAt = 0L
+    private var lastApplyTapAt = 0L
+    private var applyRetryCount = 0
 
     private var overlayView: LinearLayout? = null
     private var overlayText: TextView? = null
@@ -190,13 +192,14 @@ class ApplyAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 4. Dismiss cookie / notification popups blocking the job page.
+        // 4. Dismiss cookie / notification popups blocking the job page (including Coinbase Accept/Reject).
         if (snapshot.pageType == PageType.POPUP_OR_COOKIE) {
-            val dismissBtn = findBestButton(snapshot.buttons, listOf("accept all", "accept cookies", "allow all", "got it", "not now", "maybe later", "no thanks"))
+            val dismissBtn = findBestButton(snapshot.buttons, listOf("accept all", "accept cookies", "allow all", "accept", "reject all", "reject", "got it", "not now", "maybe later", "no thanks"))
             if (dismissBtn != null) {
                 AgentState.actionCountThisJob.value += 1
                 updateStatus("Dismissing popup...")
                 AgentState.log("[${snapshot.portalLabel()}] Dismissing '${dismissBtn.label}'.")
+                AgentState.addTrace("CLICK", "Popup / Cookie Banner", dismissBtn.label, "Clearing overlay so Apply button is reachable.", "phone")
                 tapElement(dismissBtn)
                 return
             }
@@ -353,6 +356,7 @@ class ApplyAccessibilityService : AccessibilityService() {
             "apply externally",
             "quick apply",
             "apply now",
+            "get started",
             "apply"
         )
         val submitLabels = listOf(
@@ -385,13 +389,61 @@ class ApplyAccessibilityService : AccessibilityService() {
         if (snapshot.pageType == PageType.JOB_DETAIL) {
             val applyBtn = findBestButton(safeButtons, applyLabels)
             if (applyBtn != null) {
+                val nowMs = System.currentTimeMillis()
+                // Wait briefly after tapping Apply so Greenhouse/Coinbase finish scrolling/navigating before doing anything else!
+                if (lastApplyTapAt > 0L && nowMs - lastApplyTapAt < 2600L) {
+                    updateStatus("Waiting for form...")
+                    return
+                }
                 val key = "click:${snapshot.screenHash}:${applyBtn.label.lowercase(Locale.getDefault())}"
                 if (!AgentState.attemptedKeysThisJob.contains(key)) {
                     AgentState.attemptedKeysThisJob.add(key)
+                    lastApplyTapAt = nowMs
+                    applyRetryCount = 1
                     AgentState.actionCountThisJob.value += 1
                     updateStatus("Tapping ${applyBtn.label.take(18)}...")
                     AgentState.log("[${snapshot.portalLabel()}] JOB_DETAIL -> Tapping '${applyBtn.label}'.")
+                    AgentState.addTrace("CLICK", snapshot.portalLabel(), applyBtn.label, "Opening application form.", "phone")
                     tapElement(applyBtn)
+                    return
+                } else if (applyRetryCount < 2 && nowMs - lastApplyTapAt >= 2600L) {
+                    // Retry once with direct coordinate tap (helps web <a href="#app"> buttons in Samsung Browser!).
+                    lastApplyTapAt = nowMs
+                    applyRetryCount = 2
+                    AgentState.actionCountThisJob.value += 1
+                    updateStatus("Retrying ${applyBtn.label.take(14)}...")
+                    AgentState.addTrace("CLICK", snapshot.portalLabel(), "${applyBtn.label} (retry)", "Direct gesture tap fallback.", "phone")
+                    dispatchTapAtBounds(applyBtn.bounds)
+                    return
+                }
+            }
+        } else {
+            lastApplyTapAt = 0L
+            applyRetryCount = 0
+        }
+
+        // HARD SAFETY GATE: NEVER spam Review / Next / Submit while a visible field has an inline error
+        // (e.g., blank Current/Expected CTC "Invalid input") or an unselected required dropdown!
+        if (snapshot.pageType == PageType.APPLICATION_FORM) {
+            val blockingInput = snapshot.inputs.firstOrNull { inp ->
+                inp.errorMessage.isNotBlank() && AgentState.isPlaceholderValue(inp.currentValue)
+            }
+            val blockingDropdown = snapshot.dropdowns.firstOrNull { dd ->
+                PageAnalyzer.isDropdownPlaceholder(dd.currentValue)
+            }
+            if (blockingInput != null) {
+                val lbl = blockingInput.questionContext.ifBlank { blockingInput.label }.ifBlank { "required field" }
+                val knownAns = AgentState.answerForHint(lbl, blockingInput.currentValue, blockingInput.errorMessage)
+                if (knownAns.isBlank()) {
+                    pauseForUserOnForm("Fill: ${lbl.take(22)}")
+                    return
+                }
+            }
+            if (blockingDropdown != null) {
+                val qLbl = blockingDropdown.questionContext.ifBlank { blockingDropdown.label }.ifBlank { "dropdown" }
+                val ddKey = "dd:${snapshot.screenHash}:${qLbl.lowercase(Locale.getDefault()).take(24)}"
+                if (AgentState.attemptedKeysThisJob.contains(ddKey)) {
+                    pauseForUserOnForm("Pick: ${qLbl.take(22)}")
                     return
                 }
             }
@@ -406,6 +458,7 @@ class ApplyAccessibilityService : AccessibilityService() {
                     AgentState.actionCountThisJob.value += 1
                     updateStatus("Submitting...")
                     AgentState.log("[${snapshot.portalLabel()}] Tapping '${submitBtn.label}'.")
+                    AgentState.addTrace("VERIFY", snapshot.portalLabel(), submitBtn.label, "All fields ready — submitting application.", "phone")
                     tapElement(submitBtn)
                     return
                 }

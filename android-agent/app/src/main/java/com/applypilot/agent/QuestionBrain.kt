@@ -126,6 +126,14 @@ object QuestionBrain {
             return intYears
         }
 
+        // 5.5. Additional months of experience (e.g. LinkedIn "Please select your total additional months of experience").
+        if (q.contains("additional month") || q.contains("months of experience") || (q.contains("month") && q.contains("experience"))) {
+            val rawNum = Regex("""\d+(\.\d+)?""").find(rules.experienceYears)?.value ?: "3.2"
+            val parts = rawNum.split(".")
+            val months = if (parts.size == 2) parts[1].take(1).toIntOrNull() ?: 2 else 0
+            return months.coerceIn(0, 11).toString()
+        }
+
         // 6. Notice period — numeric vs text-aware!
         if (q.contains("notice") || q.contains("how soon") || q.contains("join in") || q.contains("availability to join") || q.contains("days to join")) {
             val days = Regex("""\d+""").find(rules.noticePeriodDays)?.value ?: "30"
@@ -139,10 +147,10 @@ object QuestionBrain {
         }
 
         // 7. Compensation / CTC.
-        if (q.contains("current ctc") || q.contains("current salary") || q.contains("current compensation") || q.contains("present ctc") || q.contains("current annual")) {
+        if (q.contains("current ctc") || q.contains("current salary") || q.contains("current compensation") || q.contains("present ctc") || q.contains("current annual") || q.contains("current yearly")) {
             return formatCompValue(rules.currentCtc, q, errLow)
         }
-        if (q.contains("expected ctc") || q.contains("expected salary") || q.contains("expected compensation") || q.contains("salary expectation") || q.contains("desired salary")) {
+        if (q.contains("expected ctc") || q.contains("expected salary") || q.contains("expected compensation") || q.contains("salary expectation") || q.contains("desired salary") || q.contains("expected yearly")) {
             return formatCompValue(rules.expectedCtc, q, errLow)
         }
 
@@ -215,9 +223,20 @@ object QuestionBrain {
             }
         }
 
-        // 5. Years-of-experience bucket choice list (e.g., "0-1", "2-4", "3-5 years").
+        // 4.5. Additional months dropdown (e.g., "0", "1", "2", "3"...).
+        if (q.contains("additional month") || (q.contains("month") && q.contains("experience"))) {
+            val rawNum = Regex("""\d+(\.\d+)?""").find(rules.experienceYears)?.value ?: "3.2"
+            val parts = rawNum.split(".")
+            val months = if (parts.size == 2) parts[1].take(1).toIntOrNull() ?: 2 else 0
+            val mStr = months.coerceIn(0, 11).toString()
+            optionLabels.firstOrNull { it.trim() == mStr || it.trim().startsWith("$mStr ") }?.let { return it }
+        }
+
+        // 5. Years-of-experience bucket or exact whole-number dropdown (e.g., "3", "3 years", "2-4").
         if (q.contains("experience") || q.contains("year")) {
             val yrs = wholeNumberYears(rules.experienceYears).toIntOrNull() ?: 3
+            val yStr = yrs.toString()
+            optionLabels.firstOrNull { it.trim() == yStr || it.trim().startsWith("$yStr year") }?.let { return it }
             for (opt in optionLabels) {
                 val range = Regex("""(\d+)\s*(?:-|–|\bto\b)\s*(\d+)""").find(opt.lowercase(Locale.getDefault()))
                 if (range != null) {

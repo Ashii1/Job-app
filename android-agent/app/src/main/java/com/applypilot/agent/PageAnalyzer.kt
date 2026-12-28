@@ -177,7 +177,9 @@ object PageAnalyzer {
                 val dropdownLabel = combinedText.ifBlank {
                     if (isSpinnerClass) collectDescendantText(node) else ""
                 }.trim()
-                val looksLikeUnselectedDropdown = isSpinnerClass || isDropdownPlaceholder(dropdownLabel)
+                val looksLikeUnselectedDropdown = isSpinnerClass ||
+                    isDropdownPlaceholder(dropdownLabel) ||
+                    (cls.contains("DropDown") && dropdownLabel.length <= 24)
 
                 if (hasArea && looksLikeUnselectedDropdown) {
                     val clickableAncestor = findClickableAncestor(node)
@@ -317,7 +319,8 @@ object PageAnalyzer {
 
     fun isDropdownPlaceholder(labelRaw: String): Boolean {
         val l = labelRaw.trim().lowercase(Locale.getDefault())
-        return l == "select an option" ||
+        return l.isEmpty() ||
+            l == "select an option" ||
             l == "select option" ||
             l == "select..." ||
             l == "select" ||
@@ -327,7 +330,9 @@ object PageAnalyzer {
             l == "tap to select" ||
             l == "pick an option" ||
             l == "select one" ||
-            l == "none selected"
+            l == "none selected" ||
+            l == "-- select --" ||
+            l == "--"
     }
 
     private fun classifyPage(
@@ -359,25 +364,36 @@ object PageAnalyzer {
             allTextLow.contains("applied successfully") ||
             allTextLow.contains("successfully applied") ||
             allTextLow.contains("application submitted") ||
+            allTextLow.contains("application received") ||
             allTextLow.contains("thank you for applying") ||
             allTextLow.contains("you've applied") ||
             allTextLow.contains("your application was sent") ||
-            allTextLow.contains("we received your application")
+            allTextLow.contains("we received your application") ||
+            (allTextLow.contains("application status") && allTextLow.contains("submitted"))
         ) {
             return PageType.CONFIRMATION
         }
 
         if (
             allTextLow.contains("already applied") ||
+            (allTextLow.contains("applied") && allTextLow.contains("ago") && allTextLow.contains("view resume")) ||
             buttonLabelsLow.any { it == "applied" || it == "you applied" }
         ) {
             return PageType.ALREADY_APPLIED
         }
 
         val hasCookieBtn = buttonLabelsLow.any {
-            it == "accept all" || it == "accept cookies" || it == "allow all" || it == "got it" || it == "not now" || it == "maybe later"
+            it == "accept all" ||
+                it == "accept cookies" ||
+                it == "allow all" ||
+                it == "accept" ||
+                it == "reject all" ||
+                it == "reject" ||
+                it == "got it" ||
+                it == "not now" ||
+                it == "maybe later"
         }
-        if (hasCookieBtn && (allTextLow.contains("cookie") || allTextLow.contains("privacy") || allTextLow.contains("notification") || allTextLow.contains("turn on"))) {
+        if (hasCookieBtn && (allTextLow.contains("cookie") || allTextLow.contains("privacy") || allTextLow.contains("notification") || allTextLow.contains("turn on") || allTextLow.contains("personal data"))) {
             return PageType.POPUP_OR_COOKIE
         }
 
@@ -392,6 +408,7 @@ object PageAnalyzer {
             allTextLow.contains("apply for this job") ||
             allTextLow.contains("additional questions") ||
             allTextLow.contains("invalid input") ||
+            allTextLow.contains("this field is required") ||
             Regex("""\b\d+\s*/\s*\d+\s*pages?\b""").containsMatchIn(allTextLow)
 
         if (inputCount >= 1 && (hasSubmitOrResume || buttonLabelsLow.any { it == "next" || it == "continue" || it == "review" })) {
@@ -404,6 +421,7 @@ object PageAnalyzer {
                 it == "apply now" ||
                 it == "apply" ||
                 it == "easily apply" ||
+                it == "get started" ||
                 it.contains("apply on company") ||
                 it.contains("apply externally") ||
                 it.contains("quick apply") ||
@@ -437,6 +455,7 @@ object PageAnalyzer {
             "apply on company site",
             "apply on company website",
             "apply for this job",
+            "get started",
             "next",
             "next question",
             "continue",
@@ -461,6 +480,9 @@ object PageAnalyzer {
             "accept all",
             "accept cookies",
             "allow all",
+            "accept",
+            "reject all",
+            "reject",
             "got it",
             "not now",
             "maybe later",
