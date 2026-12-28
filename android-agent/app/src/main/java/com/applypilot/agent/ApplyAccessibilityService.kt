@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Locale
 
 class ApplyAccessibilityService : AccessibilityService() {
 
@@ -12,8 +13,9 @@ class ApplyAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        AgentState.init(applicationContext)
         AgentState.isServiceConnected.value = true
-        AgentState.log("Accessibility Agent connected (scoped to Naukri, LinkedIn, Indeed & Chrome).")
+        AgentState.log("Accessibility Agent connected (Naukri, LinkedIn, Indeed & Chrome).")
     }
 
     override fun onDestroy() {
@@ -28,83 +30,145 @@ class ApplyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!AgentState.isRunning.value) return
+        val pkg = event?.packageName?.toString().orEmpty()
+        if (pkg == applicationContext.packageName) return
+
         val now = System.currentTimeMillis()
-        if (now - lastActionAt < 900L) return
+        if (now - lastActionAt < 950L) return
 
         val root = rootInActiveWindow ?: return
+        val job = AgentState.activeJob()
 
-        // Safety: Never automate password, OTP, or CAPTCHA screens.
+        // Safety cap to prevent runaway looping on unexpected portal screens.
+        if (AgentState.actionCountThisJob.value >= 20) {
+            AgentState.stopAgent("Paused after 20 automatic steps — review the screen manually.")
+            return
+        }
+
+        // 1. Pause safely on login, password, OTP, or CAPTCHA screens.
         if (containsSensitivePrompt(root)) {
-            AgentState.log("Paused on login / OTP / CAPTCHA screen — complete manually, then resume.")
+            if (job != null) AgentState.setJobStatus(job, JobStatus.PAUSED)
             AgentState.isRunning.value = false
+            AgentState.log("Paused on login / OTP / CAPTCHA — complete it once, then tap Open & Auto-Apply again.")
             return
         }
 
-        // 1. Stop gracefully if portal confirms submission.
-        if (hasAnyText(root, listOf("application sent", "applied successfully", "successfully applied", "application submitted"))) {
-            val idx = AgentState.activeIndex.value
-            if (idx in AgentState.jobs.indices) {
-                AgentState.jobs[idx].status.value = "Applied"
-                AgentState.appliedCount.value += 1
-                AgentState.log("Confirmed Applied: " + AgentState.jobs[idx].company)
+        // 2. Detect confirmed application submission.
+        val confirmPhrases = listOf(
+            "application sent",
+            "applied successfully",
+            "successfully applied",
+            "application submitted",
+            "thank you for applying",
+            "you've applied",
+            "your application was sent"
+        )
+        if (hasAnyText(root, confirmPhrases)) {
+            if (job != null && job.status.value != JobStatus.APPLIED) {
+                AgentState.setJobStatus(job, JobStatus.APPLIED)
+                AgentState.log("Confirmed Applied: ${job.company}!")
             }
+            AgentState.isRunning.value = false
             lastActionAt = now
             return
         }
 
-        // 2. Skip already-applied roles cleanly.
-        if (hasExactText(root, listOf("already applied", "applied"))) {
-            val idx = AgentState.activeIndex.value
-            if (idx in AgentState.jobs.indices && AgentState.jobs[idx].status.value == "Ready") {
-                AgentState.jobs[idx].status.value = "Already Applied"
-                AgentState.log("Skipped already-applied role: " + AgentState.jobs[idx].company)
+        // 3. Detect already-applied roles cleanly.
+        if (hasExactText(root, listOf("already applied", "you applied"))) {
+            if (job != null && job.status.value != JobStatus.APPLIED) {
+                AgentState.setJobStatus(job, JobStatus.ALREADY_APPLIED)
+                AgentState.log("Skipped already-applied role: ${job.company}.")
             }
+            AgentState.isRunning.value = false
             lastActionAt = now
             return
         }
 
-        // 3. Auto-fill empty EditText fields from saved CandidateRules.
+        // 4. Auto-fill empty EditText fields using hint, contentDescription, viewId, AND sibling label text.
         val filled = fillEmptyInputs(root)
         if (filled > 0) {
-            AgentState.log("Auto-filled $filled field(s).")
+            AgentState.actionCountThisJob.value += 1
+            AgentState.log("Auto-filled $filled form field(s).")
+            // If Naukri / chat form shows a Send/Save button beside the input, click it next cycle.
             lastActionAt = now
             return
         }
 
-        // 4. Advance multi-step buttons in order: Submit (only if autoSubmit ON) -> Review -> Next/Continue -> Apply.
+        // 5. Auto-answer unchecked Yes/No radio groups & toggle prompts when question context matches rules.
+        if (answerYesNoPrompts(root)) {
+            AgentState.actionCountThisJob.value += 1
+            lastActionAt = now
+            return
+        }
+
+        // 6. Click Submit (only when autoSubmit is enabled).
         if (AgentState.autoSubmit.value) {
-            if (clickButtonMatching(root, listOf("submit application", "submit your application", "save and apply", "submit"))) {
-                val idx = AgentState.activeIndex.value
-                if (idx in AgentState.jobs.indices) {
-                    AgentState.jobs[idx].status.value = "Submitted"
-                    AgentState.appliedCount.value += 1
-                    AgentState.log("Clicked Submit for " + AgentState.jobs[idx].company)
+            val submitLabels = listOf(
+                "submit application",
+                "submit your application",
+                "save and apply",
+                "confirm and apply",
+                "submit"
+            )
+            if (clickButtonMatching(root, submitLabels)) {
+                AgentState.actionCountThisJob.value += 1
+                if (job != null) {
+                    AgentState.setJobStatus(job, JobStatus.APPLIED)
+                    AgentState.log("Submitted application for ${job.company}.")
                 }
                 lastActionAt = now
                 return
             }
         }
 
+        // 7. Advance multi-step buttons & Naukri chatbot replies.
         val stepLabels = listOf(
             "review your application",
             "review",
             "save and continue",
+            "continue to apply",
             "continue",
+            "next question",
             "next",
+            "send",
+            "save",
+            "done",
             "easy apply",
+            "apply on company site",
             "apply now",
             "apply"
         )
         if (clickButtonMatching(root, stepLabels)) {
+            AgentState.actionCountThisJob.value += 1
             AgentState.log("Clicked Apply / Next step automatically.")
             lastActionAt = now
+            return
+        }
+
+        // 8. If no button or input is visible yet, scroll down up to 3 times to reveal Apply / Submit below the fold.
+        if (AgentState.scrollCountThisJob.value < 3) {
+            val scrollable = findScrollableNode(root)
+            if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                AgentState.scrollCountThisJob.value += 1
+                AgentState.actionCountThisJob.value += 1
+                AgentState.log("Scrolling down to locate Apply / Submit button...")
+                lastActionAt = now
+            }
         }
     }
 
     private fun containsSensitivePrompt(node: AccessibilityNodeInfo): Boolean {
         if (node.isPassword) return true
-        val t = (node.text?.toString() ?: "").lowercase()
-        if (t.contains("enter otp") || t.contains("verification code") || t.contains("verify you are human") || t.contains("captcha")) {
+        val t = (node.text?.toString() ?: "").lowercase(Locale.getDefault())
+        if (
+            t.contains("enter otp") ||
+            t.contains("one-time password") ||
+            t.contains("verification code") ||
+            t.contains("verify you are human") ||
+            t.contains("captcha") ||
+            t.contains("sign in to apply") ||
+            t.contains("enter your password")
+        ) {
             return true
         }
         for (i in 0 until node.childCount) {
@@ -124,15 +188,18 @@ class ApplyAccessibilityService : AccessibilityService() {
                 } else {
                     null
                 }
+                val nearbyLabel = collectNearbyText(node.parent)
                 val hint = listOfNotNull(
                     hintVal,
                     node.contentDescription?.toString(),
-                    node.viewIdResourceName
+                    node.viewIdResourceName,
+                    nearbyLabel
                 ).joinToString(" ")
                 val ans = AgentState.answerForHint(hint)
                 if (ans.isNotBlank()) {
-                    val args = Bundle()
-                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ans)
+                    val args = Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ans)
+                    }
                     if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                         count++
                     }
@@ -146,6 +213,64 @@ class ApplyAccessibilityService : AccessibilityService() {
         return count
     }
 
+    private fun collectNearbyText(parent: AccessibilityNodeInfo?): String {
+        if (parent == null) return ""
+        val parts = mutableListOf<String>()
+        for (i in 0 until parent.childCount.coerceAtMost(8)) {
+            val sibling = parent.getChild(i) ?: continue
+            if (sibling.className?.toString() != "android.widget.EditText") {
+                val txt = sibling.text?.toString()?.trim().orEmpty()
+                if (txt.length in 2..140) parts.add(txt)
+                val desc = sibling.contentDescription?.toString()?.trim().orEmpty()
+                if (desc.length in 2..140 && desc != txt) parts.add(desc)
+            }
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fun answerYesNoPrompts(node: AccessibilityNodeInfo): Boolean {
+        val parent = node
+        if (parent.childCount in 2..6) {
+            var hasYes = false
+            var hasNo = false
+            var yesNode: AccessibilityNodeInfo? = null
+            var noNode: AccessibilityNodeInfo? = null
+            var alreadyChecked = false
+            val contextTexts = mutableListOf<String>()
+
+            for (i in 0 until parent.childCount) {
+                val c = parent.getChild(i) ?: continue
+                val t = (c.text?.toString() ?: c.contentDescription?.toString() ?: "").trim()
+                val low = t.lowercase(Locale.getDefault())
+                if (c.isChecked) alreadyChecked = true
+                if (low == "yes" && c.isClickable) {
+                    hasYes = true
+                    yesNode = c
+                } else if (low == "no" && c.isClickable) {
+                    hasNo = true
+                    noNode = c
+                } else if (t.length in 4..180) {
+                    contextTexts.add(t)
+                }
+            }
+
+            if (hasYes && hasNo && !alreadyChecked) {
+                val qContext = (contextTexts.joinToString(" ") + " " + collectNearbyText(parent.parent))
+                val choice = AgentState.yesNoPreferenceForQuestion(qContext)
+                val target = if (choice == "Yes") yesNode else if (choice == "No") noNode else null
+                if (target != null && target.isEnabled && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    AgentState.log("Auto-selected '$choice' for screening question.")
+                    return true
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (answerYesNoPrompts(child)) return true
+        }
+        return false
+    }
+
     private fun clickButtonMatching(node: AccessibilityNodeInfo, labels: List<String>): Boolean {
         for (target in labels) {
             val matched = findClickableByLabel(node, target)
@@ -157,9 +282,11 @@ class ApplyAccessibilityService : AccessibilityService() {
     }
 
     private fun findClickableByLabel(node: AccessibilityNodeInfo, targetLower: String): AccessibilityNodeInfo? {
-        val text = (node.text?.toString() ?: "").trim().lowercase()
-        val desc = (node.contentDescription?.toString() ?: "").trim().lowercase()
-        if ((text == targetLower || desc == targetLower || (targetLower.length > 5 && text.contains(targetLower))) && node.isClickable) {
+        val text = (node.text?.toString() ?: "").trim().lowercase(Locale.getDefault())
+        val desc = (node.contentDescription?.toString() ?: "").trim().lowercase(Locale.getDefault())
+        val exactMatch = text == targetLower || desc == targetLower
+        val containsMatch = targetLower.length > 5 && (text.contains(targetLower) || desc.contains(targetLower))
+        if ((exactMatch || containsMatch) && node.isClickable) {
             return node
         }
         for (i in 0 until node.childCount) {
@@ -170,8 +297,18 @@ class ApplyAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun findScrollableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isScrollable) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val hit = findScrollableNode(child)
+            if (hit != null) return hit
+        }
+        return null
+    }
+
     private fun hasAnyText(node: AccessibilityNodeInfo, phrases: List<String>): Boolean {
-        val t = (node.text?.toString() ?: "").lowercase()
+        val t = (node.text?.toString() ?: "").lowercase(Locale.getDefault())
         if (phrases.any { t.contains(it) }) return true
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
@@ -181,7 +318,7 @@ class ApplyAccessibilityService : AccessibilityService() {
     }
 
     private fun hasExactText(node: AccessibilityNodeInfo, phrases: List<String>): Boolean {
-        val t = (node.text?.toString() ?: "").trim().lowercase()
+        val t = (node.text?.toString() ?: "").trim().lowercase(Locale.getDefault())
         if (phrases.any { t == it }) return true
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue

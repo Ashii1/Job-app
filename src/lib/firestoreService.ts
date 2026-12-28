@@ -12,7 +12,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, isOfflineError, OperationType } from './firebase';
 import {
   buildAutoFilledFields,
   buildTailoredCoverLetter,
@@ -52,10 +52,31 @@ function cleanFilledFields(fields: FilledField[]): FilledField[] {
   }));
 }
 
+export async function withOfflineRetry<T>(
+  operation: () => Promise<T>,
+  delaysMs: number[] = [700, 1500]
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      if (!isOfflineError(err) || attempt === delaysMs.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+    }
+  }
+  throw lastError;
+}
+
 export async function fetchProfile(userId: string): Promise<CandidateProfile | null> {
   const path = `users/${userId}/profile/main`;
   try {
-    const snap = await getDoc(doc(db, 'users', userId, 'profile', 'main'));
+    const snap = await withOfflineRetry(() =>
+      getDoc(doc(db, 'users', userId, 'profile', 'main'))
+    );
     return snap.exists() ? (snap.data() as CandidateProfile) : null;
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
@@ -120,7 +141,7 @@ export async function fetchQABank(userId: string): Promise<ScreeningQA[]> {
   const path = `users/${userId}/qaBank`;
   try {
     const q = query(collection(db, 'users', userId, 'qaBank'), limit(100));
-    const snap = await getDocs(q);
+    const snap = await withOfflineRetry(() => getDocs(q));
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ScreeningQA, 'id'>) }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
@@ -197,7 +218,7 @@ export async function fetchApplicationEvents(
       orderBy('createdAt', 'desc'),
       limit(40)
     );
-    const snap = await getDocs(q);
+    const snap = await withOfflineRetry(() => getDocs(q));
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ApplicationEvent, 'id'>) }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);

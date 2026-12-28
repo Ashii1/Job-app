@@ -13,10 +13,16 @@ import {
   auth,
   db,
   handleFirestoreError,
+  isOfflineError,
   OperationType,
   testConnection,
 } from './lib/firebase';
-import { fetchProfile, fetchQABank, saveProfile } from './lib/firestoreService';
+import {
+  fetchProfile,
+  fetchQABank,
+  saveProfile,
+  withOfflineRetry,
+} from './lib/firestoreService';
 import { buildDefaultProfile } from './lib/sampleData';
 import type {
   CandidateProfile,
@@ -35,6 +41,7 @@ function WorkspaceApp() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [loadingData, setLoadingData] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
   const [view, setView] = useState<NavView>('agent');
   const [profile, setProfile] = useState<CandidateProfile | null>(null);
@@ -91,6 +98,7 @@ function WorkspaceApp() {
   const loadWorkspaceData = useCallback(
     async (uid: string, displayName: string | null, email: string | null) => {
       setLoadingData(true);
+      setConnectionError(null);
       try {
         let existingProfile = await fetchProfile(uid);
         if (!existingProfile && email) {
@@ -102,11 +110,13 @@ function WorkspaceApp() {
 
         const [qaList, appsSnap] = await Promise.all([
           fetchQABank(uid),
-          getDocs(
-            query(
-              collection(db, 'users', uid, 'applications'),
-              orderBy('updatedAt', 'desc'),
-              limit(100)
+          withOfflineRetry(() =>
+            getDocs(
+              query(
+                collection(db, 'users', uid, 'applications'),
+                orderBy('updatedAt', 'desc'),
+                limit(100)
+              )
             )
           ).catch((err) =>
             handleFirestoreError(err, OperationType.LIST, `users/${uid}/applications`)
@@ -120,6 +130,16 @@ function WorkspaceApp() {
             ...(d.data() as Omit<JobApplication, 'id'>),
           }))
         );
+      } catch (err) {
+        if (isOfflineError(err)) {
+          setConnectionError(
+            'Could not reach the database right now. Check your internet connection and tap Retry.'
+          );
+        } else {
+          setConnectionError(
+            'Unable to load your saved workspace data. Please tap Retry.'
+          );
+        }
       } finally {
         setLoadingData(false);
       }
@@ -133,28 +153,50 @@ function WorkspaceApp() {
     }
   }, [authReady, user, loadWorkspaceData]);
 
+  useEffect(() => {
+    if (!connectionError || !user) return;
+    const handleBackOnline = () => {
+      loadWorkspaceData(user.uid, user.displayName, user.email);
+    };
+    window.addEventListener('online', handleBackOnline);
+    return () => window.removeEventListener('online', handleBackOnline);
+  }, [connectionError, user, loadWorkspaceData]);
+
   const refreshData = useCallback(async () => {
     if (!user) return;
-    const [qaList, appsSnap] = await Promise.all([
-      fetchQABank(user.uid),
-      getDocs(
-        query(
-          collection(db, 'users', user.uid, 'applications'),
-          orderBy('updatedAt', 'desc'),
-          limit(100)
-        )
-      ).catch((err) =>
-        handleFirestoreError(err, OperationType.LIST, `users/${user.uid}/applications`)
-      ),
-    ]);
+    try {
+      const [qaList, appsSnap] = await Promise.all([
+        fetchQABank(user.uid),
+        withOfflineRetry(() =>
+          getDocs(
+            query(
+              collection(db, 'users', user.uid, 'applications'),
+              orderBy('updatedAt', 'desc'),
+              limit(100)
+            )
+          )
+        ).catch((err) =>
+          handleFirestoreError(err, OperationType.LIST, `users/${user.uid}/applications`)
+        ),
+      ]);
 
-    setQaBank(qaList);
-    setApplications(
-      appsSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<JobApplication, 'id'>),
-      }))
-    );
+      setQaBank(qaList);
+      setApplications(
+        appsSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<JobApplication, 'id'>),
+        }))
+      );
+      setConnectionError(null);
+    } catch (err) {
+      if (isOfflineError(err)) {
+        setConnectionError(
+          'Could not refresh from the database right now. Showing last loaded data.'
+        );
+      } else {
+        setConnectionError('Unable to refresh workspace data. Please tap Retry.');
+      }
+    }
   }, [user]);
 
   if (!authReady) {
@@ -274,7 +316,20 @@ function WorkspaceApp() {
           </div>
         </header>
 
-        <main className="flex-1 p-4 pb-24 sm:p-8 sm:pb-24 lg:pb-8 max-w-[1200px] w-full">
+        <main className="flex-1 p-4 pb-24 sm:p-8 sm:pb-24 lg:pb-8 max-w-[1200px] w-full space-y-4">
+          {connectionError && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#92400E]">
+              <span>{connectionError}</span>
+              <button
+                type="button"
+                onClick={() => loadWorkspaceData(user.uid, user.displayName, user.email)}
+                className="px-3 py-1.5 rounded-md bg-[#92400E] text-white font-medium hover:bg-[#78350F] transition-colors shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {loadingData && applications.length === 0 ? (
             <div className="space-y-4">
               <div className="h-20 bg-white border border-[#E2E8F0] rounded-lg animate-pulse" />
