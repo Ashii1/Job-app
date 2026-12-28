@@ -137,6 +137,22 @@ function getOrCreateSyncToken(userId: string): string {
   }
 }
 
+function normalizeJobUrl(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    u.hash = '';
+    const keepParams = new Set(['jk', 'vjk', 'gh_jid']);
+    const nextParams = new URLSearchParams();
+    u.searchParams.forEach((v, k) => {
+      if (keepParams.has(k.toLowerCase())) nextParams.set(k.toLowerCase(), v);
+    });
+    u.search = nextParams.toString() ? `?${nextParams.toString()}` : '';
+    return u.toString().replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return raw.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
 function normalizeWorkerUrl(raw: string): string | null {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return null;
@@ -200,6 +216,14 @@ export function AIAgentView({
     'indeed',
     'company',
   ]);
+  const [queuePortalFilter, setQueuePortalFilter] = useState<'all' | JobPlatform>('all');
+  const [searchRound, setSearchRound] = useState<number>(() => {
+    try {
+      return Number(localStorage.getItem(`applypilot_search_round_${userId}`) || '0') || 0;
+    } catch {
+      return 0;
+    }
+  });
   const [autoSubmit, setAutoSubmit] = useState(true);
 
   const [syncToken] = useState<string>(() => getOrCreateSyncToken(userId));
@@ -239,7 +263,7 @@ export function AIAgentView({
   const knownAppsByUrl = useMemo(() => {
     const map = new Map<string, JobApplication>();
     for (const app of applications) {
-      if (app.jobUrl) map.set(app.jobUrl.trim().toLowerCase(), app);
+      if (app.jobUrl) map.set(normalizeJobUrl(app.jobUrl), app);
     }
     return map;
   }, [applications]);
@@ -252,6 +276,24 @@ export function AIAgentView({
           isSafeHttpUrl(a.jobUrl)
       ),
     [applications]
+  );
+
+  const visibleQueuedJobs = useMemo(
+    () =>
+      queuePortalFilter === 'all'
+        ? queuedJobs
+        : queuedJobs.filter((j) => j.platform === queuePortalFilter),
+    [queuePortalFilter, queuedJobs]
+  );
+
+  const queuePortalCounts = useMemo(
+    () => ({
+      naukri: queuedJobs.filter((j) => j.platform === 'naukri').length,
+      indeed: queuedJobs.filter((j) => j.platform === 'indeed').length,
+      linkedin: queuedJobs.filter((j) => j.platform === 'linkedin').length,
+      company: queuedJobs.filter((j) => j.platform === 'company').length,
+    }),
+    [queuedJobs]
   );
 
   const appliedCount = useMemo(
@@ -316,7 +358,7 @@ export function AIAgentView({
             keywords,
             locationFilter,
             profile: buildProfilePayload(),
-            jobs: applications.slice(0, 80).map((a) => ({
+            jobs: applications.slice(0, 100).map((a) => ({
               id: a.id,
               company: a.company,
               role: a.role,
@@ -327,6 +369,8 @@ export function AIAgentView({
                 a.status
               )
                 ? 'applied'
+                : a.status === 'rejected' || a.status === 'withdrawn'
+                ? 'skipped'
                 : 'approved',
               source: 'ApplyPilot',
             })),
@@ -348,7 +392,7 @@ export function AIAgentView({
         // Reflect jobs applied on the Android Phone Agent directly back into Firestore!
         let pulledApplied = false;
         for (const rj of Array.isArray(data.jobs) ? data.jobs : []) {
-          const urlKey = (rj.jobUrl || '').trim().toLowerCase();
+          const urlKey = normalizeJobUrl(rj.jobUrl || '');
           if (
             (rj.status === 'applied' || rj.status === 'already_applied') &&
             urlKey &&
@@ -538,31 +582,63 @@ export function AIAgentView({
   const handleFetchAndRunAgent = async () => {
     setBusyAction(true);
     setErrorMessage('');
-    setStatusMessage('Fetching live jobs and launching Gemini AI Agent...');
+    setStatusMessage(
+      `Searching Naukri, Indeed, LinkedIn & Company boards (round #${searchRound + 1}, excluding ${knownAppsByUrl.size} already seen/applied)...`
+    );
     try {
+      const excludeUrls = Array.from(knownAppsByUrl.keys()).slice(-350);
       const fetchRes = await fetch('/api/jobs/fetch-live', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           keywords,
           locationFilter,
+          portals,
+          excludeUrls,
+          searchRound,
           includeFintechBoards: portals.includes('company'),
-          limit: 30,
+          limit: 50,
         }),
       });
       let fetched: LiveFetchedJob[] = [];
+      let breakdownText = '';
       if (fetchRes.ok) {
-        const d = await fetchRes.json();
+        const d = (await fetchRes.json()) as {
+          jobs?: LiveFetchedJob[];
+          portalCounts?: { naukri?: number; indeed?: number; linkedin?: number; company?: number };
+        };
         fetched = (Array.isArray(d.jobs) ? d.jobs : []).filter(
           (j: LiveFetchedJob) => portals.includes(j.platform) && isSafeHttpUrl(j.jobUrl)
         );
+        if (d.portalCounts) {
+          const parts: string[] = [];
+          if (d.portalCounts.naukri) parts.push(`Naukri: ${d.portalCounts.naukri}`);
+          if (d.portalCounts.indeed) parts.push(`Indeed: ${d.portalCounts.indeed}`);
+          if (d.portalCounts.linkedin) parts.push(`LinkedIn: ${d.portalCounts.linkedin}`);
+          if (d.portalCounts.company) parts.push(`Company: ${d.portalCounts.company}`);
+          breakdownText = parts.join(' · ');
+        }
       }
+
+      // Advance search round so next search queries fresh keywords & pages
+      const nextRound = (searchRound + 1) % 20;
+      setSearchRound(nextRound);
+      try {
+        localStorage.setItem(`applypilot_search_round_${userId}`, String(nextRound));
+      } catch {
+        // ignore storage errors
+      }
+
+      // IMPORTANT: Filter out already-known/applied URLs FIRST, THEN take up to 20 brand-new jobs
       const seen = new Set(Array.from(knownAppsByUrl.keys()));
-      const newlyAdded: JobApplication[] = [];
-      for (const j of fetched.slice(0, 12)) {
-        const k = j.jobUrl.trim().toLowerCase();
-        if (seen.has(k)) continue;
+      const unseenJobs = fetched.filter((j) => {
+        const k = normalizeJobUrl(j.jobUrl);
+        if (!k || seen.has(k)) return false;
         seen.add(k);
+        return true;
+      });
+      const newlyAdded: JobApplication[] = [];
+      for (const j of unseenJobs.slice(0, 20)) {
         newlyAdded.push(await createReadyJob(j));
       }
       if (newlyAdded.length > 0) await onRefresh();
@@ -571,10 +647,12 @@ export function AIAgentView({
       if (targetJob) {
         await runGeminiPlanOnJob(targetJob);
         setStatusMessage(
-          `AI Agent analyzed ${targetJob.company} (${targetJob.role}), prepared resume-grounded answers & cover letter, and synced ${newlyAdded.length} new job(s) to your Android Phone Agent.`
+          `Found ${newlyAdded.length} NEW unapplied job(s)${breakdownText ? ` (${breakdownText})` : ''}. AI Agent prepared ${targetJob.company} and synced everything to your phone.`
         );
       } else {
-        setStatusMessage('No new jobs matched those filters right now.');
+        setStatusMessage(
+          `No brand-new unapplied jobs left on search round #${searchRound + 1}. Tap again to search the next keyword page.`
+        );
       }
 
       if (workerStatus?.online && workerStatus?.paired && agentToken) {
@@ -666,7 +744,7 @@ export function AIAgentView({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       setStatusMessage(
-        `Downloaded ApplyPilot-Android-Agent.zip (v4.0) pre-loaded with your exact profile, ${Math.min(applications.length, 40)} synced job(s), and Device Sync Token.`
+        `Downloaded ApplyPilot-Android-Agent.zip (v4.2) pre-loaded with your exact profile, ${Math.min(applications.length, 40)} synced job(s), and Device Sync Token.`
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Android download failed.');
@@ -932,10 +1010,10 @@ export function AIAgentView({
           <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-md p-4 space-y-3">
             <div className="space-y-1">
               <p className="text-xs font-semibold text-[#0F172A]">
-                Sync This Exact UI &amp; Data to Your Android Phone (v4.0)
+                Sync This Exact UI &amp; Data to Your Android Phone (v4.2)
               </p>
               <p className="text-[11px] text-[#475569] leading-relaxed">
-                Copy the Device Sync Token below into your Android app&apos;s <strong>Resume → Device Sync Token</strong> field—or download the updated v4.0 Android project with your token, profile, and all {applications.length} job(s) already pre-loaded.
+                Copy the Device Sync Token below into your Android app&apos;s <strong>Resume → Device Sync Token</strong> field—or download the updated v4.2 Android project with multi-portal Naukri/Indeed/LinkedIn search, applied-job exclusion, and your token pre-loaded.
               </p>
             </div>
 
@@ -973,7 +1051,7 @@ export function AIAgentView({
                 className="h-10 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium bg-[#0F172A] text-white rounded-md hover:bg-[#1E293B] disabled:opacity-60"
               >
                 <Download className="w-3.5 h-3.5" />
-                {downloadingAndroid ? 'Building v4.0 ZIP...' : 'Download Android App v4.0 (.zip)'}
+                {downloadingAndroid ? 'Building v4.2 ZIP...' : 'Download Android App v4.2 (.zip)'}
               </button>
               <button
                 type="button"
@@ -1084,29 +1162,61 @@ export function AIAgentView({
         )}
       </section>
 
-      {/* 5. Unified Job Queue */}
+      {/* 5. Unified New Job Queue with Portal Filters */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
-        <div className="px-4 py-3.5 sm:px-5 border-b border-[#E2E8F0] flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-[#0F172A]">Queued ({queuedJobs.length})</h3>
-          <button
-            type="button"
-            onClick={onOpenJobs}
-            className="text-xs font-medium text-[#1D4ED8] whitespace-nowrap"
-          >
-            View Applied ({appliedCount})
-          </button>
+        <div className="px-4 py-3.5 sm:px-5 border-b border-[#E2E8F0] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#0F172A]">
+              New Queue ({visibleQueuedJobs.length})
+            </h3>
+            <button
+              type="button"
+              onClick={onOpenJobs}
+              className="text-xs font-medium text-[#1D4ED8] whitespace-nowrap"
+            >
+              Applied ({appliedCount})
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['all', `All (${queuedJobs.length})`],
+                ['naukri', `Naukri (${queuePortalCounts.naukri})`],
+                ['indeed', `Indeed (${queuePortalCounts.indeed})`],
+                ['linkedin', `LinkedIn (${queuePortalCounts.linkedin})`],
+                ['company', `Company (${queuePortalCounts.company})`],
+              ] as Array<['all' | JobPlatform, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setQueuePortalFilter(key)}
+                className={`px-2.5 py-1 text-[11px] font-medium rounded border transition-colors ${
+                  queuePortalFilter === key
+                    ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                    : 'bg-[#F8FAFC] text-[#334155] border-[#CBD5E1] hover:bg-[#F1F5F9]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {queuedJobs.length === 0 ? (
+        {visibleQueuedJobs.length === 0 ? (
           <div className="p-6 text-center space-y-1">
-            <p className="text-sm font-medium text-[#0F172A]">No queued jobs yet</p>
+            <p className="text-sm font-medium text-[#0F172A]">
+              {queuePortalFilter === 'all'
+                ? 'No new queued jobs yet'
+                : `No new ${queuePortalFilter} jobs in queue`}
+            </p>
             <p className="text-xs text-[#64748B]">
-              Tap <strong>Find Jobs &amp; Run AI Agent</strong> above to pull matching openings and prepare full AI application plans.
+              Tap <strong>Find Jobs &amp; Run AI Agent</strong> to run a multi-keyword search across Naukri, Indeed, LinkedIn &amp; Company boards (applied jobs are automatically excluded).
             </p>
           </div>
         ) : (
           <div className="divide-y divide-[#E2E8F0]">
-            {queuedJobs.slice(0, 25).map((job) => {
+            {visibleQueuedJobs.slice(0, 30).map((job) => {
               const plan = jobPlans[job.id];
               const isPlanning = planningJobId === job.id;
               return (

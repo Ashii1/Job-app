@@ -36,24 +36,47 @@ object JobSearchClient {
 
     suspend fun searchMatchingJobs(
         keywordsRaw: String,
-        locationFilter: String
+        locationFilter: String,
+        aiServerUrl: String = "",
+        excludeUrls: List<String> = emptyList(),
+        searchRound: Int = 0
     ): SearchOutcome = withContext(Dispatchers.IO) {
         val terms = keywordsRaw
             .split(",")
             .map { it.trim().lowercase(Locale.getDefault()) }
             .filter { it.length >= 2 }
-            .ifEmpty { listOf("react", "frontend", "ui") }
-        val primaryKw = terms.first()
+            .ifEmpty { listOf("react", "frontend", "ui", "next.js", "typescript") }
+
+        val excluded = excludeUrls
+            .map { AgentState.normalizeJobUrl(it) }
+            .filter { it.isNotBlank() }
+            .toSet()
 
         val collected = mutableListOf<JobItem>()
-        val sourceCounts = linkedMapOf<String, Int>()
+        val sourceNotes = mutableListOf<String>()
 
-        // 1. Live LinkedIn Guest Jobs API (Chennai, Bengaluru, Kerala, Tamil Nadu / Remote)
+        // 1. PRIMARY: Fetch live Naukri + Indeed + LinkedIn + Company jobs from your Published Server
+        //    (uses Gemini Google Search grounding so Android actually gets real Naukri & Indeed postings!).
+        val cleanServer = aiServerUrl.trim().replace(Regex("/+$"), "")
+        if (cleanServer.startsWith("https://") || cleanServer.startsWith("http://")) {
+            val serverResult = fetchFromServer(cleanServer, keywordsRaw, locationFilter, excludeUrls, searchRound)
+            if (serverResult.first.isNotEmpty()) {
+                collected.addAll(serverResult.first)
+            }
+            if (serverResult.second.isNotBlank()) {
+                sourceNotes.add(serverResult.second)
+            }
+        }
+
+        // 2. DIRECT MULTI-QUERY FALLBACK / ENRICHMENT:
+        //    Search MULTIPLE user keywords (rotated per round) + paginated offsets on LinkedIn!
+        val variants = buildQueryVariants(terms)
         val liHubs = when (locationFilter) {
             "remote" -> listOf("Remote India" to "India")
             "all_india" -> listOf(
                 "Chennai" to "Chennai, Tamil Nadu, India",
                 "Bengaluru" to "Bengaluru, Karnataka, India",
+                "Hyderabad" to "Hyderabad, Telangana, India",
                 "India" to "India"
             )
             else -> listOf(
@@ -62,63 +85,188 @@ object JobSearchClient {
                 "Kerala" to "Kerala, India"
             )
         }
-        var liTotal = 0
-        for ((label, geo) in liHubs) {
-            val found = fetchLinkedInHub(primaryKw, geo, label, locationFilter == "remote")
+        val startOffset = (searchRound % 4) * 25
+        for ((idx, pair) in liHubs.withIndex()) {
+            val (label, geo) = pair
+            val kwQuery = variants[(searchRound + idx) % variants.size]
+            val found = fetchLinkedInHub(kwQuery, geo, label, locationFilter == "remote", startOffset)
             collected.addAll(found)
-            liTotal += found.size
         }
-        if (liTotal > 0) sourceCounts["LinkedIn"] = liTotal
 
-        // 2. Remotive public remote jobs API
-        val remotive = fetchRemotive(terms)
-        collected.addAll(remotive)
-        if (remotive.isNotEmpty()) sourceCounts["Remotive"] = remotive.size
+        // 3. Remotive multi-tag remote jobs
+        val remTag = terms[searchRound % terms.size].substringBefore(" ")
+        collected.addAll(fetchRemotive(terms, remTag))
+        if (remTag != "react") collected.addAll(fetchRemotive(terms, "react"))
 
-        // 3. Jobicy public remote jobs API
-        val jobicy = fetchJobicy(terms)
-        collected.addAll(jobicy)
-        if (jobicy.isNotEmpty()) sourceCounts["Jobicy"] = jobicy.size
+        // 4. Jobicy multi-tag remote jobs
+        collected.addAll(fetchJobicy(terms, remTag))
 
-        // 4. Arbeitnow public board API
-        val arbeit = fetchArbeitnow(terms)
-        collected.addAll(arbeit)
-        if (arbeit.isNotEmpty()) sourceCounts["Arbeitnow"] = arbeit.size
+        // 5. Arbeitnow public board API
+        collected.addAll(fetchArbeitnow(terms))
 
-        // 5. Greenhouse & Lever public company boards
-        var atsTotal = 0
-        for ((slug, company) in greenhouseBoards) {
-            val gh = fetchGreenhouse(slug, company, terms)
-            collected.addAll(gh)
-            atsTotal += gh.size
-        }
-        for ((slug, company) in leverBoards) {
-            val lv = fetchLever(slug, company, terms)
-            collected.addAll(lv)
-            atsTotal += lv.size
-        }
-        if (atsTotal > 0) sourceCounts["Company Boards"] = atsTotal
-
-        // Deduplicate, apply location filter, and rank South India + React/UI first
-        val seen = mutableSetOf<String>()
-        val filtered = collected
-            .filter { item ->
-                val norm = item.jobUrl.trim().lowercase(Locale.getDefault())
-                if (!norm.startsWith("https://") && !norm.startsWith("http://")) return@filter false
-                if (!seen.add(norm)) return@filter false
-                matchesLocation(item.location, item.platform, locationFilter)
+        // 6. Greenhouse & Lever public company boards (only fetch if server didn't already return plenty)
+        val hasServerCompany = collected.count { it.platform == "company" } >= 10
+        if (!hasServerCompany) {
+            for ((slug, company) in greenhouseBoards) {
+                collected.addAll(fetchGreenhouse(slug, company, terms))
             }
-            .sortedByDescending { scoreJob(it) }
-            .take(45)
-
-        val summary = if (filtered.isEmpty()) {
-            "No live matches returned right now. Check internet or tap Naukri / LinkedIn / Indeed search below."
-        } else {
-            val breakdown = sourceCounts.entries.joinToString(", ") { "${it.key}: ${it.value}" }
-            "Found ${filtered.size} matching jobs ($breakdown)."
+            for ((slug, company) in leverBoards) {
+                collected.addAll(fetchLever(slug, company, terms))
+            }
         }
 
-        SearchOutcome(filtered, summary)
+        // Deduplicate, EXCLUDE already-applied / already-skipped URLs, and apply location filter
+        val seen = excluded.toMutableSet()
+        val uniqueNew = collected.filter { item ->
+            val norm = AgentState.normalizeJobUrl(item.jobUrl)
+            if (!norm.startsWith("https://") && !norm.startsWith("http://")) return@filter false
+            if (!seen.add(norm)) return@filter false
+            matchesLocation(item.location, item.platform, locationFilter)
+        }
+
+        // Fair round-robin interleaving across Naukri, Indeed, LinkedIn, and Company Boards
+        // so Naukri and Indeed ALWAYS appear right at the top instead of buried under LinkedIn!
+        val order = listOf("naukri", "indeed", "linkedin", "company")
+        val buckets = linkedMapOf(
+            "naukri" to mutableListOf<JobItem>(),
+            "indeed" to mutableListOf<JobItem>(),
+            "linkedin" to mutableListOf<JobItem>(),
+            "company" to mutableListOf<JobItem>()
+        )
+        for (job in uniqueNew) {
+            val key = job.platform.lowercase(Locale.getDefault())
+            (buckets[key] ?: buckets["company"]!!).add(job)
+        }
+        order.forEach { key ->
+            buckets[key]?.sortByDescending { scoreJob(it) }
+        }
+
+        val interleaved = mutableListOf<JobItem>()
+        var r = 0
+        var addedAny = true
+        while (addedAny && interleaved.size < 60) {
+            addedAny = false
+            for (key in order) {
+                val list = buckets[key] ?: continue
+                if (r < list.size) {
+                    interleaved.add(list[r])
+                    addedAny = true
+                    if (interleaved.size >= 60) break
+                }
+            }
+            r++
+        }
+
+        val counts = linkedMapOf<String, Int>()
+        val nCount = interleaved.count { it.platform == "naukri" }
+        val iCount = interleaved.count { it.platform == "indeed" }
+        val lCount = interleaved.count { it.platform == "linkedin" }
+        val cCount = interleaved.count { it.platform == "company" }
+        if (nCount > 0) counts["Naukri"] = nCount
+        if (iCount > 0) counts["Indeed"] = iCount
+        if (lCount > 0) counts["LinkedIn"] = lCount
+        if (cCount > 0) counts["Company"] = cCount
+
+        val summary = if (interleaved.isEmpty()) {
+            val extra = if (sourceNotes.isNotEmpty()) " (${sourceNotes.joinToString("; ")})" else ""
+            "No brand-new cloud jobs on search #${searchRound + 1}$extra. Tap Naukri / Indeed / LinkedIn below to scan & auto-apply directly in the app."
+        } else {
+            val breakdown = counts.entries.joinToString(", ") { "${it.key}: ${it.value}" }
+            val note = if (nCount == 0 && iCount == 0) {
+                " · For Naukri & Indeed, tap their Scan & Apply buttons below"
+            } else {
+                ""
+            }
+            "Found ${interleaved.size} NEW jobs ($breakdown)$note."
+        }
+
+        SearchOutcome(interleaved, summary)
+    }
+
+    private fun buildQueryVariants(terms: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        for (t in terms.take(6)) {
+            val label = if (Regex("developer|engineer|architect", RegexOption.IGNORE_CASE).containsMatchIn(t)) {
+                t
+            } else {
+                "$t Developer"
+            }
+            if (out.none { it.equals(label, ignoreCase = true) }) out.add(label)
+        }
+        if (out.isEmpty()) {
+            out.addAll(listOf("React.js Developer", "Frontend Developer", "UI Developer", "Next.js Developer"))
+        } else if (out.size == 1) {
+            out.add("${out[0]} UI")
+            out.add("Frontend Developer")
+        }
+        return out
+    }
+
+    private fun fetchFromServer(
+        serverUrl: String,
+        keywords: String,
+        locationFilter: String,
+        excludeUrls: List<String>,
+        searchRound: Int
+    ): Pair<List<JobItem>, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val mappedLoc = when (locationFilter) {
+                "all_india" -> "india"
+                "remote" -> "remote"
+                else -> "south_india_remote"
+            }
+            val payload = JSONObject().apply {
+                put("keywords", keywords)
+                put("locationFilter", mappedLoc)
+                put("portals", JSONArray(listOf("naukri", "indeed", "linkedin", "company")))
+                put("excludeUrls", JSONArray(excludeUrls.takeLast(300)))
+                put("searchRound", searchRound)
+                put("includeFintechBoards", true)
+                put("limit", 50)
+            }
+            val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+            conn = (URL("$serverUrl/api/jobs/fetch-live").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 9000
+                readTimeout = 24000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+            }
+            conn.outputStream.use { it.write(bytes) }
+            if (conn.responseCode !in 200..299) {
+                return Pair(emptyList(), "Server search HTTP ${conn.responseCode}")
+            }
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val root = JSONObject(text)
+            val arr = root.optJSONArray("jobs") ?: JSONArray()
+            val out = mutableListOf<JobItem>()
+            for (i in 0 until arr.length()) {
+                val j = arr.optJSONObject(i) ?: continue
+                val url = j.optString("jobUrl").trim()
+                val role = j.optString("role").trim()
+                if (url.isBlank() || role.isBlank()) continue
+                val platform = j.optString("platform", AppLauncher.inferPlatform(url)).lowercase(Locale.getDefault())
+                out.add(
+                    JobItem(
+                        id = j.optString("id", "srv_${abs(url.hashCode())}"),
+                        company = j.optString("company", "Company").take(100),
+                        role = role.take(140),
+                        platform = platform,
+                        jobUrl = url,
+                        location = j.optString("location", "India").ifBlank { "India" }.take(100),
+                        source = j.optString("sourceFeed", j.optString("atsProvider", platform.replaceFirstChar { it.uppercase() })),
+                        status = androidx.compose.runtime.mutableStateOf(JobStatus.APPROVED)
+                    )
+                )
+            }
+            Pair(out, "")
+        } catch (e: Exception) {
+            Pair(emptyList(), "Server unreachable")
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun httpGet(urlStr: String, accept: String = "application/json"): String? {
@@ -149,15 +297,16 @@ object JobSearchClient {
     }
 
     private fun fetchLinkedInHub(
-        primaryKw: String,
+        queryText: String,
         geoQuery: String,
         hubLabel: String,
-        remoteOnly: Boolean
+        remoteOnly: Boolean,
+        startOffset: Int
     ): List<JobItem> {
-        val kw = URLEncoder.encode("$primaryKw Frontend UI Developer", "UTF-8")
+        val kw = URLEncoder.encode(queryText, "UTF-8")
         val loc = URLEncoder.encode(geoQuery, "UTF-8")
         val remoteFlag = if (remoteOnly) "&f_WT=2" else ""
-        val url = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=$kw&location=$loc&f_AL=true&f_TPR=r2592000$remoteFlag&start=0"
+        val url = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=$kw&location=$loc&f_TPR=r2592000$remoteFlag&start=$startOffset"
         val html = httpGet(url, "text/html,application/xhtml+xml") ?: return emptyList()
 
         val titleRegex = Regex("base-search-card__title[^>]*>([\\s\\S]*?)</h3>")
@@ -196,8 +345,9 @@ object JobSearchClient {
         return out
     }
 
-    private fun fetchRemotive(terms: List<String>): List<JobItem> {
-        val body = httpGet("https://remotive.com/api/remote-jobs?search=react&limit=25") ?: return emptyList()
+    private fun fetchRemotive(terms: List<String>, searchTag: String): List<JobItem> {
+        val enc = URLEncoder.encode(searchTag.ifBlank { "react" }, "UTF-8")
+        val body = httpGet("https://remotive.com/api/remote-jobs?search=$enc&limit=25") ?: return emptyList()
         val arr = runCatching { JSONObject(body).optJSONArray("jobs") }.getOrNull() ?: return emptyList()
         val out = mutableListOf<JobItem>()
         for (i in 0 until arr.length()) {
@@ -222,8 +372,9 @@ object JobSearchClient {
         return out.take(10)
     }
 
-    private fun fetchJobicy(terms: List<String>): List<JobItem> {
-        val body = httpGet("https://jobicy.com/api/v2/remote-jobs?count=20&tag=react") ?: return emptyList()
+    private fun fetchJobicy(terms: List<String>, searchTag: String): List<JobItem> {
+        val cleanTag = searchTag.replace(Regex("[^a-z0-9]"), "").ifBlank { "react" }
+        val body = httpGet("https://jobicy.com/api/v2/remote-jobs?count=20&tag=$cleanTag") ?: return emptyList()
         val arr = runCatching { JSONObject(body).optJSONArray("jobs") }.getOrNull() ?: return emptyList()
         val out = mutableListOf<JobItem>()
         for (i in 0 until arr.length()) {
@@ -348,7 +499,7 @@ object JobSearchClient {
         val isIndia = l.contains("india") || isSouthIndia
         return when (filter) {
             "remote" -> isRemote
-            "south_india" -> isSouthIndia || isRemote || (platform == "linkedin" && isIndia)
+            "south_india" -> isSouthIndia || isRemote || isIndia || platform == "naukri" || platform == "indeed"
             else -> true
         }
     }
@@ -363,7 +514,6 @@ object JobSearchClient {
         else if (l.contains("tamil nadu") || l.contains("kerala") || l.contains("coimbatore")) s += 12
         else if (l.contains("india")) s += 8
         else if (l.contains("remote")) s += 5
-        if (j.platform == "linkedin") s += 5
         if (t.contains("react")) s += 5
         if (t.contains("next")) s += 4
         if (t.contains("ui")) s += 4

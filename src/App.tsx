@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { collection, limit, orderBy, query, getDocs } from 'firebase/firestore';
-import { Bot, CheckCircle2, FileText, LogOut } from 'lucide-react';
+import { BarChart3, Bot, CheckCircle2, FileText, LogOut } from 'lucide-react';
 import { AIAgentView } from './components/AIAgentView';
 import { ApplicationsView } from './components/ApplicationsView';
 import { AuthGate } from './components/AuthGate';
+import { IntelligenceHubView } from './components/IntelligenceHubView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProfileView } from './components/ProfileView';
@@ -33,6 +34,7 @@ import type {
 
 const VIEW_TITLES: Record<NavView, string> = {
   agent: 'Agent',
+  intelligence: 'Intelligence',
   jobs: 'Applied',
   profile: 'Resume',
 };
@@ -223,6 +225,7 @@ function WorkspaceApp() {
     count?: number;
   }> = [
     { id: 'agent', label: 'Agent', shortLabel: 'Agent', icon: Bot },
+    { id: 'intelligence', label: 'Intelligence', shortLabel: 'Hub', icon: BarChart3 },
     {
       id: 'jobs',
       label: 'Applied',
@@ -351,6 +354,16 @@ function WorkspaceApp() {
                 />
               )}
 
+              {view === 'intelligence' && (
+                <IntelligenceHubView
+                  userId={user.uid}
+                  profile={profile}
+                  applications={applications}
+                  onRefresh={refreshData}
+                  onOpenProfile={() => setView('profile')}
+                />
+              )}
+
               {view === 'jobs' && (
                 <ApplicationsView
                   userId={user.uid}
@@ -377,10 +390,10 @@ function WorkspaceApp() {
           )}
         </main>
 
-        {/* Mobile Bottom Navigation Bar (3 focused tabs) */}
+        {/* Mobile Bottom Navigation Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-[#E2E8F0] grid grid-cols-3 h-16 px-2"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-[#E2E8F0] grid grid-cols-4 h-16 px-2"
         >
           {navItems.map((tab) => {
             const Icon = tab.icon;

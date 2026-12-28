@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -252,14 +253,23 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                     AgentState.saveRules(rules.copy(keywords = kw, locationFilter = loc))
                     isSearching = true
                     scope.launch {
-                        val outcome = JobSearchClient.searchMatchingJobs(kw, loc)
+                        val round = AgentState.searchRound
+                        val excluded = AgentState.allKnownExcludedUrls()
+                        val outcome = JobSearchClient.searchMatchingJobs(
+                            keywordsRaw = kw,
+                            locationFilter = loc,
+                            aiServerUrl = AgentState.rules.value.aiServerUrl,
+                            excludeUrls = excluded,
+                            searchRound = round
+                        )
                         val added = AgentState.mergeDiscoveredJobs(outcome.jobs)
                         AgentState.approveAllMatched()
-                        AgentState.lastSearchSummary.value = "${outcome.summary} ($added new, queued)"
+                        AgentState.bumpSearchRound()
+                        AgentState.lastSearchSummary.value = "${outcome.summary} ($added added to queue · round #${round + 1})"
                         AgentState.addTrace(
                             "OBSERVE",
-                            "Live Job Discovery",
-                            "${added} new job(s)",
+                            "Multi-Portal Job Discovery",
+                            "$added new job(s)",
                             outcome.summary,
                             "phone",
                             ""
@@ -296,7 +306,15 @@ private fun ApplyPilotApp(onOpenAccessibilitySettings: () -> Unit) {
                 },
                 onOpenPortalSearch = { portal, kw, loc ->
                     AgentState.saveRules(rules.copy(keywords = kw, locationFilter = loc))
-                    AppLauncher.openNativePortalSearch(context, portal, kw, loc)
+                    val round = AgentState.searchRound
+                    AgentState.bumpSearchRound()
+                    if (connected) {
+                        AgentState.armPortalScan(portal)
+                    }
+                    val ok = AppLauncher.openNativePortalSearch(context, portal, kw, loc, round)
+                    if (!ok && connected) {
+                        AgentState.stopAgent("Could not open ${portal.replaceFirstChar { it.uppercase() }} app.")
+                    }
                 },
                 onAddManualUrl = { url ->
                     val platform = AppLauncher.inferPlatform(url)
@@ -372,11 +390,35 @@ private fun AgentTabView(
 ) {
     var keywords by remember(rules.keywords) { mutableStateOf(rules.keywords) }
     var locationFilter by remember(rules.locationFilter) { mutableStateOf(rules.locationFilter) }
+    var portalFilter by remember { mutableStateOf("all") }
     var showAddUrl by remember { mutableStateOf(false) }
     var manualUrl by remember { mutableStateOf("") }
 
-    val nextReady = queuedJobs.firstOrNull {
-        it.status.value == JobStatus.APPROVED || it.status.value == JobStatus.PAUSED
+    val naukriQueued = queuedJobs.count { it.platform.equals("naukri", ignoreCase = true) }
+    val indeedQueued = queuedJobs.count { it.platform.equals("indeed", ignoreCase = true) }
+    val linkedinQueued = queuedJobs.count { it.platform.equals("linkedin", ignoreCase = true) }
+    val companyQueued = queuedJobs.count {
+        !it.platform.equals("naukri", ignoreCase = true) &&
+            !it.platform.equals("indeed", ignoreCase = true) &&
+            !it.platform.equals("linkedin", ignoreCase = true)
+    }
+
+    val visibleQueued = if (portalFilter == "all") {
+        queuedJobs
+    } else if (portalFilter == "company") {
+        queuedJobs.filter {
+            !it.platform.equals("naukri", ignoreCase = true) &&
+                !it.platform.equals("indeed", ignoreCase = true) &&
+                !it.platform.equals("linkedin", ignoreCase = true)
+        }
+    } else {
+        queuedJobs.filter { it.platform.equals(portalFilter, ignoreCase = true) }
+    }
+
+    val nextReady = visibleQueued.firstOrNull {
+        it.status.value == JobStatus.APPROVED
+    } ?: queuedJobs.firstOrNull {
+        it.status.value == JobStatus.APPROVED
     }
 
     LazyColumn(
@@ -553,7 +595,7 @@ private fun AgentTabView(
                     }
 
                     HorizontalDivider(color = SlateBorder)
-                    Text("Open filtered search in app:", fontSize = 11.sp, color = SlateMuted)
+                    Text("Scan & auto-apply directly in app:", fontSize = 11.sp, color = SlateMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         listOf("naukri" to "Naukri", "linkedin" to "LinkedIn", "indeed" to "Indeed").forEach { (id, lbl) ->
                             OutlinedButton(
@@ -633,21 +675,39 @@ private fun AgentTabView(
             }
         }
 
-        // 5. Queued Jobs List (matches Web Preview)
+        // 5. Queued Jobs List with Portal Filter Chips (Naukri | Indeed | LinkedIn | Company)
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Queued (${queuedJobs.size})", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
-                TextButton(onClick = onOpenApplied) {
-                    Text("View Applied ($appliedCount)", fontSize = 12.sp, color = BrandBlue)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("New Queue (${visibleQueued.size})", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = SlateInk)
+                    TextButton(onClick = onOpenApplied) {
+                        Text("Applied ($appliedCount)", fontSize = 12.sp, color = BrandBlue)
+                    }
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val chips = listOf(
+                        "all" to "All (${queuedJobs.size})",
+                        "naukri" to "Naukri ($naukriQueued)",
+                        "indeed" to "Indeed ($indeedQueued)",
+                        "linkedin" to "LinkedIn ($linkedinQueued)",
+                        "company" to "Company ($companyQueued)"
+                    )
+                    items(chips, key = { it.first }) { (key, label) ->
+                        FilterChip(
+                            selected = portalFilter == key,
+                            onClick = { portalFilter = key },
+                            label = { Text(label, fontSize = 11.sp, maxLines = 1) }
+                        )
+                    }
                 }
             }
         }
 
-        if (queuedJobs.isEmpty()) {
+        if (visibleQueued.isEmpty()) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -655,9 +715,14 @@ private fun AgentTabView(
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("No queued jobs yet", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = SlateInk)
                         Text(
-                            "Tap Find Live Jobs or Sync Web Data to pull your exact Web Preview queue.",
+                            if (portalFilter == "all") "No new queued jobs yet" else "No new $portalFilter jobs in queue",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = SlateInk
+                        )
+                        Text(
+                            "Tap Find Live Jobs to run a multi-keyword search across Naukri, Indeed, LinkedIn & Company boards (applied jobs are automatically excluded).",
                             fontSize = 12.sp,
                             color = SlateMuted
                         )
@@ -665,7 +730,7 @@ private fun AgentTabView(
                 }
             }
         } else {
-            items(queuedJobs, key = { it.id }) { job ->
+            items(visibleQueued, key = { it.id }) { job ->
                 val st = job.status.value
                 val statusColor = when (st) {
                     JobStatus.PAUSED -> WarningAmber

@@ -36,9 +36,21 @@ object AppLauncher {
         return launchWithFallback(context, parsed, preferredPkg)
     }
 
-    fun openNativePortalSearch(context: Context, portal: String, keywords: String, locationFilter: String): Boolean {
-        val primaryKw = keywords.split(",").map { it.trim() }.firstOrNull { it.isNotBlank() } ?: "React Frontend Developer"
-        val encKw = URLEncoder.encode(primaryKw, "UTF-8")
+    fun openNativePortalSearch(
+        context: Context,
+        portal: String,
+        keywords: String,
+        locationFilter: String,
+        searchRound: Int = 0
+    ): Boolean {
+        val terms = keywords.split(",").map { it.trim() }.filter { it.length >= 2 }
+            .ifEmpty { listOf("React.js Developer", "Frontend Developer", "UI Developer", "Next.js Developer") }
+        val activeKw = terms[searchRound % terms.size]
+        val encKw = URLEncoder.encode(activeKw, "UTF-8")
+        val naukriSlug = activeKw.lowercase(Locale.getDefault())
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+            .ifBlank { "react-js-developer" }
         val locText = when (locationFilter) {
             "remote" -> "Remote"
             "all_india" -> "India"
@@ -48,9 +60,9 @@ object AppLauncher {
 
         val url = when (portal) {
             "naukri" -> when (locationFilter) {
-                "remote" -> "https://www.naukri.com/react-js-frontend-ui-developer-jobs?wfhType=2&experience=3&jobAge=7"
-                "all_india" -> "https://www.naukri.com/react-js-frontend-ui-developer-jobs?experience=3&jobAge=7"
-                else -> "https://www.naukri.com/react-js-frontend-ui-developer-jobs-in-chennai-bengaluru-kochi-thiruvananthapuram?experience=3&jobAge=7"
+                "remote" -> "https://www.naukri.com/$naukriSlug-jobs?wfhType=2&experience=3&jobAge=7"
+                "all_india" -> "https://www.naukri.com/$naukriSlug-jobs?experience=3&jobAge=7"
+                else -> "https://www.naukri.com/$naukriSlug-jobs-in-chennai-bengaluru-kochi-thiruvananthapuram?experience=3&jobAge=7"
             }
             "linkedin" -> "https://www.linkedin.com/jobs/search/?keywords=$encKw&location=$encLoc&f_AL=true&f_TPR=r604800"
             "indeed" -> "https://in.indeed.com/jobs?q=$encKw&l=${if (locationFilter == "remote") "Remote" else if (locationFilter == "all_india") "India" else "Chennai%2C+Tamil+Nadu"}&fromage=7"

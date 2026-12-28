@@ -142,7 +142,7 @@ export interface AutomationRun {
   createdAt?: unknown;
 }
 
-export type NavView = 'agent' | 'jobs' | 'profile';
+export type NavView = 'agent' | 'intelligence' | 'jobs' | 'profile';
 
 export const PLATFORM_LABELS: Record<JobPlatform, string> = {
   naukri: 'Naukri',

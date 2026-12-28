@@ -172,6 +172,8 @@ class ApplyAccessibilityService : AccessibilityService() {
         if (snapshot.pageType == PageType.CONFIRMATION) {
             if (job != null && job.status.value != JobStatus.APPLIED) {
                 AgentState.setJobStatus(job, JobStatus.APPLIED)
+            } else if (job == null && AgentState.portalScanMode.value) {
+                AgentState.appliedCount.value += 1
             }
             AgentState.log("[${snapshot.portalLabel()}] Confirmation detected — marked ${job?.company ?: "job"} as Applied!")
             AgentState.addTrace("DONE", job?.company ?: snapshot.portalLabel(), "Applied", "Confirmation screen detected automatically.", "phone")
@@ -510,6 +512,17 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
+        // 10.5. Direct In-App Portal Scan Mode (Naukri / Indeed / LinkedIn):
+        // When browsing search results, automatically skip any "Applied" card and open the next NEW job!
+        if (AgentState.portalScanMode.value &&
+            snapshot.inputs.isEmpty() &&
+            snapshot.pageType != PageType.APPLICATION_FORM &&
+            snapshot.pageType != PageType.JOB_DETAIL &&
+            tryTapNextUnappliedJobCard(root, snapshot)
+        ) {
+            return
+        }
+
         // 11. Smart scroll — NEVER throw away a half-completed application form just because one new question needs you!
         if (AgentState.unchangedScrolls >= 3 || AgentState.scrollCountThisJob.value >= 12) {
             val hasUnansweredRequired = snapshot.pageType == PageType.APPLICATION_FORM && (
@@ -524,7 +537,9 @@ class ApplyAccessibilityService : AccessibilityService() {
                 return
             }
             AgentState.log("[${snapshot.portalLabel()}] Reached bottom or no actionable button left (${snapshot.inputs.size} in, ${snapshot.dropdowns.size} dd, ${snapshot.buttons.size} btn).")
-            if (AgentState.queueMode.value) {
+            if (AgentState.portalScanMode.value) {
+                advanceOrStop("Next card...", 1400L, null)
+            } else if (AgentState.queueMode.value) {
                 job?.let { AgentState.setJobStatus(it, JobStatus.PAUSED) }
                 advanceOrStop("Paused — moving to next...", 1800L, job?.id)
             } else {
@@ -533,6 +548,90 @@ class ApplyAccessibilityService : AccessibilityService() {
             return
         }
         tryScrollForward(root, snapshot, "Scanning further down...")
+    }
+
+    private fun tryTapNextUnappliedJobCard(root: AccessibilityNodeInfo, snapshot: PageSnapshot): Boolean {
+        val roleKeywords = listOf(
+            "react", "frontend", "front end", "front-end", "ui developer", "ui engineer",
+            "next.js", "nextjs", "typescript", "javascript", "web developer",
+            "full stack", "fullstack", "software engineer", "software developer"
+        )
+        val skipLabels = listOf(
+            "easy apply", "apply now", "filter", "sort", "date posted", "experience",
+            "salary", "location", "remote", "work from home", "save", "saved",
+            "home", "my jobs", "messages", "profile", "notifications", "search",
+            "show results", "clear", "reset", "view all", "see all", "jobs"
+        )
+
+        var chosenNode: AccessibilityNodeInfo? = null
+        var chosenTitle = ""
+
+        fun collectText(node: AccessibilityNodeInfo, sb: StringBuilder, depth: Int) {
+            if (depth > 4 || sb.length > 500) return
+            node.text?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append(it).append(' ') }
+            node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { sb.append(it).append(' ') }
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                collectText(c, sb, depth + 1)
+            }
+        }
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (chosenNode != null || depth > 14) return
+            val label = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
+            val labelLow = label.lowercase(Locale.getDefault())
+            val isJobTitle = label.length in 10..95 &&
+                roleKeywords.any { labelLow.contains(it) } &&
+                skipLabels.none { labelLow == it } &&
+                !labelLow.startsWith("search ")
+
+            if (isJobTitle && !AgentState.portalScannedTitles.contains(labelLow)) {
+                // Inspect parent card text to skip any card already marked "Applied" or "Already applied"
+                var cardRoot: AccessibilityNodeInfo? = node
+                var clickableAncestor: AccessibilityNodeInfo? = if (node.isClickable) node else null
+                repeat(4) {
+                    val p = cardRoot?.parent ?: return@repeat
+                    cardRoot = p
+                    if (clickableAncestor == null && p.isClickable) clickableAncestor = p
+                }
+                val cardText = StringBuilder()
+                if (cardRoot != null) collectText(cardRoot!!, cardText, 0)
+                val ctLow = cardText.toString().lowercase(Locale.getDefault())
+                val isAlreadyApplied = ctLow.contains("already applied") ||
+                    ctLow.contains("you applied") ||
+                    Regex("""\bapplied\b""").containsMatchIn(ctLow)
+
+                if (isAlreadyApplied) {
+                    AgentState.portalScannedTitles.add(labelLow)
+                    AgentState.log("[${snapshot.portalLabel()}] Skipping already-applied card: '${label.take(36)}'.")
+                    return
+                }
+                if (clickableAncestor != null || node.isClickable) {
+                    chosenNode = clickableAncestor ?: node
+                    chosenTitle = label
+                    return
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, depth + 1)
+                if (chosenNode != null) return
+            }
+        }
+
+        walk(root, 0)
+        val target = chosenNode ?: return false
+        AgentState.portalScannedTitles.add(chosenTitle.lowercase(Locale.getDefault()))
+        if (AgentState.portalScannedTitles.size > 200) {
+            AgentState.portalScannedTitles.clear()
+        }
+        AgentState.actionCountThisJob.value = 0
+        AgentState.scrollCountThisJob.value = 0
+        AgentState.attemptedKeysThisJob.clear()
+        updateStatus("Opening: ${chosenTitle.take(18)}")
+        AgentState.log("[${snapshot.portalLabel()}] Portal Scan -> Opening NEW job '${chosenTitle.take(48)}'.")
+        AgentState.addTrace("CLICK", snapshot.portalLabel(), chosenTitle.take(60), "Opening next unapplied job card.", "phone")
+        return tapRawNode(target)
     }
 
     private fun tryPickFromOpenDropdown(activeRoot: AccessibilityNodeInfo, job: JobItem?): Boolean {
@@ -656,13 +755,16 @@ class ApplyAccessibilityService : AccessibilityService() {
                 stopWithStatus("Paused: ${decision.reason.take(28)}")
             }
             "done_applied" -> {
-                AgentState.activeJob()?.let { AgentState.setJobStatus(it, JobStatus.APPLIED) }
-                AgentState.isRunning.value = false
-                updateStatus("Applied!")
+                val curJob = AgentState.activeJob()
+                if (curJob != null) {
+                    AgentState.setJobStatus(curJob, JobStatus.APPLIED)
+                } else if (AgentState.portalScanMode.value) {
+                    AgentState.appliedCount.value += 1
+                }
                 AgentState.log("[AI] Marked Applied: ${decision.reason}")
-                AgentState.addTrace("DONE", AgentState.activeJob()?.company ?: snapshot.portalLabel(), "Applied", decision.reason, "gemini")
+                AgentState.addTrace("DONE", curJob?.company ?: snapshot.portalLabel(), "Applied", decision.reason, "gemini")
                 pushSyncAsync(force = true)
-                mainHandler.postDelayed({ hideOverlay() }, 3000L)
+                advanceOrStop("Applied!", 2000L, curJob?.id)
             }
             "click" -> {
                 val target = snapshot.elements.firstOrNull { it.id == decision.elementId }
@@ -982,6 +1084,22 @@ class ApplyAccessibilityService : AccessibilityService() {
     }
 
     private fun advanceOrStop(statusMsg: String, delayMs: Long, completedJobId: String?) {
+        if (AgentState.portalScanMode.value) {
+            updateStatus("$statusMsg Back to list...")
+            mainHandler.postDelayed({
+                if (!AgentState.portalScanMode.value) return@postDelayed
+                AgentState.actionCountThisJob.value = 0
+                AgentState.scrollCountThisJob.value = 0
+                AgentState.attemptedKeysThisJob.clear()
+                AgentState.aiActionHistory.clear()
+                AgentState.lastScreenHash = ""
+                AgentState.unchangedScrolls = 0
+                AgentState.pausedForUserInput.value = false
+                AgentState.isRunning.value = true
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }, delayMs)
+            return
+        }
         if (AgentState.queueMode.value) {
             val next = AgentState.nextApprovedJob(completedJobId)
             if (next != null) {

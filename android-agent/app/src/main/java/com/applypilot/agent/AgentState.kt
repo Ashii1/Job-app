@@ -112,6 +112,8 @@ object AgentState {
     private const val KEY_RULES = "candidate_rules_v3"
     private const val KEY_JOBS = "saved_jobs_v2"
     private const val KEY_AUTO_SUBMIT = "auto_submit_v2"
+    private const val KEY_APPLIED_HISTORY = "applied_url_history_v1"
+    private const val KEY_SEARCH_ROUND = "search_round_v1"
 
     private var initialized = false
     private var prefs: SharedPreferences? = null
@@ -119,6 +121,9 @@ object AgentState {
     val isServiceConnected = mutableStateOf(false)
     val isRunning = mutableStateOf(false)
     val queueMode = mutableStateOf(false)
+    val portalScanMode = mutableStateOf(false)
+    val activeScanPortal = mutableStateOf("")
+    val portalScannedTitles = mutableSetOf<String>()
     val autoSubmit = mutableStateOf(true)
     val rules = mutableStateOf(CandidateRules())
     val activeJobId = mutableStateOf<String?>(null)
@@ -136,6 +141,8 @@ object AgentState {
     val lastSyncedAt = mutableStateOf("")
     val liveStatusText = mutableStateOf("Idle")
     val lastSearchSummary = mutableStateOf("")
+    var searchRound: Int = 0
+    val appliedUrlHistory = mutableSetOf<String>()
     var lastScreenHash: String = ""
     var unchangedScrolls: Int = 0
     var loadingWaits: Int = 0
@@ -151,8 +158,76 @@ object AgentState {
         val p = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = p
         autoSubmit.value = p.getBoolean(KEY_AUTO_SUBMIT, true)
+        searchRound = p.getInt(KEY_SEARCH_ROUND, 0)
+        loadAppliedHistory(p)
         loadRules(p)
         loadJobs(p)
+    }
+
+    fun normalizeJobUrl(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        return runCatching {
+            val u = java.net.URI(trimmed)
+            val scheme = (u.scheme ?: "https").lowercase(Locale.getDefault())
+            val host = (u.host ?: "").lowercase(Locale.getDefault())
+            val path = (u.path ?: "").replace(Regex("/+$"), "")
+            val keepQuery = (u.rawQuery ?: "")
+                .split("&")
+                .filter { pair ->
+                    val k = pair.substringBefore("=").lowercase(Locale.getDefault())
+                    k == "jk" || k == "vjk" || k == "gh_jid"
+                }
+                .joinToString("&")
+            val qPart = if (keepQuery.isNotBlank()) "?$keepQuery" else ""
+            "$scheme://$host$path$qPart".lowercase(Locale.getDefault())
+        }.getOrElse {
+            trimmed.substringBefore("#").replace(Regex("/+$"), "").lowercase(Locale.getDefault())
+        }
+    }
+
+    private fun loadAppliedHistory(p: SharedPreferences) {
+        appliedUrlHistory.clear()
+        val raw = p.getString(KEY_APPLIED_HISTORY, null) ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val u = normalizeJobUrl(arr.optString(i))
+                if (u.isNotBlank()) appliedUrlHistory.add(u)
+            }
+        }
+    }
+
+    private fun persistAppliedHistory() {
+        val arr = JSONArray()
+        appliedUrlHistory.toList().takeLast(500).forEach { arr.put(it) }
+        prefs?.edit()?.putString(KEY_APPLIED_HISTORY, arr.toString())?.apply()
+    }
+
+    fun bumpSearchRound(): Int {
+        searchRound = (searchRound + 1) % 20
+        prefs?.edit()?.putInt(KEY_SEARCH_ROUND, searchRound)?.apply()
+        return searchRound
+    }
+
+    fun allKnownExcludedUrls(): List<String> {
+        val out = LinkedHashSet<String>()
+        out.addAll(appliedUrlHistory)
+        jobs.forEach { j ->
+            val st = j.status.value
+            if (st == JobStatus.APPLIED || st == JobStatus.ALREADY_APPLIED || st == JobStatus.SKIPPED) {
+                val n = normalizeJobUrl(j.jobUrl)
+                if (n.isNotBlank()) out.add(n)
+            }
+        }
+        return out.toList().takeLast(400)
+    }
+
+    fun rememberExcludedUrl(url: String) {
+        val n = normalizeJobUrl(url)
+        if (n.isNotBlank() && appliedUrlHistory.add(n)) {
+            persistAppliedHistory()
+        }
     }
 
     private fun loadRules(p: SharedPreferences) {
@@ -240,14 +315,19 @@ object AgentState {
                 val o = arr.getJSONObject(i)
                 val statusName = o.optString("status", JobStatus.MATCHED.name)
                 val st = runCatching { JobStatus.valueOf(statusName) }.getOrDefault(JobStatus.MATCHED)
-                if (st == JobStatus.APPLIED) applied++
+                if (st == JobStatus.APPLIED || st == JobStatus.ALREADY_APPLIED) applied++
+                val jobUrl = o.optString("jobUrl", "")
+                if (st == JobStatus.APPLIED || st == JobStatus.ALREADY_APPLIED || st == JobStatus.SKIPPED) {
+                    val norm = normalizeJobUrl(jobUrl)
+                    if (norm.isNotBlank()) appliedUrlHistory.add(norm)
+                }
                 jobs.add(
                     JobItem(
                         id = o.optString("id", "job_$i"),
                         company = o.optString("company", "Company"),
                         role = o.optString("role", "Developer"),
                         platform = o.optString("platform", "company"),
-                        jobUrl = o.optString("jobUrl", ""),
+                        jobUrl = jobUrl,
                         location = o.optString("location", "India"),
                         source = o.optString("source", "Job Board"),
                         status = mutableStateOf(st)
@@ -255,6 +335,7 @@ object AgentState {
                 )
             }
             appliedCount.value = applied
+            persistAppliedHistory()
         }
     }
 
@@ -282,28 +363,51 @@ object AgentState {
     }
 
     fun mergeDiscoveredJobs(found: List<JobItem>): Int {
-        val existingUrls = jobs.map { it.jobUrl.trim().lowercase(Locale.getDefault()) }.toMutableSet()
-        var added = 0
+        val existingUrls = jobs.map { normalizeJobUrl(it.jobUrl) }.toMutableSet()
+        existingUrls.addAll(appliedUrlHistory)
+        val fresh = mutableListOf<JobItem>()
         for (item in found) {
-            val norm = item.jobUrl.trim().lowercase(Locale.getDefault())
+            val norm = normalizeJobUrl(item.jobUrl)
             if (norm.isBlank() || existingUrls.contains(norm)) continue
             existingUrls.add(norm)
-            jobs.add(0, item)
-            added++
+            fresh.add(item)
         }
-        while (jobs.size > 80) {
-            jobs.removeAt(jobs.lastIndex)
+        if (fresh.isNotEmpty()) {
+            // Insert freshly discovered multi-portal jobs right at the top in interleaved order
+            for (i in fresh.indices.reversed()) {
+                jobs.add(0, fresh[i])
+            }
+        }
+        // Keep active queued jobs safe; trim oldest finished jobs first while keeping their URLs in appliedUrlHistory
+        while (jobs.size > 120) {
+            val removableIdx = jobs.indexOfLast {
+                it.status.value == JobStatus.APPLIED ||
+                    it.status.value == JobStatus.ALREADY_APPLIED ||
+                    it.status.value == JobStatus.SKIPPED
+            }
+            val dropIdx = if (removableIdx >= 0) removableIdx else jobs.lastIndex
+            val dropped = jobs.removeAt(dropIdx)
+            if (dropped.status.value == JobStatus.APPLIED ||
+                dropped.status.value == JobStatus.ALREADY_APPLIED ||
+                dropped.status.value == JobStatus.SKIPPED
+            ) {
+                rememberExcludedUrl(dropped.jobUrl)
+            }
         }
         persistJobs()
-        return added
+        return fresh.size
     }
 
     fun setJobStatus(job: JobItem, status: JobStatus) {
-        val wasApplied = job.status.value == JobStatus.APPLIED
+        val wasApplied = job.status.value == JobStatus.APPLIED || job.status.value == JobStatus.ALREADY_APPLIED
+        val nowApplied = status == JobStatus.APPLIED || status == JobStatus.ALREADY_APPLIED
         job.status.value = status
-        if (!wasApplied && status == JobStatus.APPLIED) {
+        if (nowApplied || status == JobStatus.SKIPPED) {
+            rememberExcludedUrl(job.jobUrl)
+        }
+        if (!wasApplied && nowApplied) {
             appliedCount.value += 1
-        } else if (wasApplied && status != JobStatus.APPLIED) {
+        } else if (wasApplied && !nowApplied) {
             appliedCount.value = (appliedCount.value - 1).coerceAtLeast(0)
         }
         persistJobs()
@@ -367,9 +471,34 @@ object AgentState {
         log("Armed AI Agent for ${job.company} (${job.targetAppLabel()})${if (queueMode.value) " [Queue Mode]" else ""}.")
     }
 
+    fun armPortalScan(portal: String) {
+        portalScanMode.value = true
+        queueMode.value = false
+        activeScanPortal.value = portal.lowercase(Locale.getDefault())
+        activeJobId.value = null
+        actionCountThisJob.value = 0
+        scrollCountThisJob.value = 0
+        resumeManualClickedThisJob.value = false
+        awaitingCountryPickThisJob.value = false
+        pendingDropdownQuestion = ""
+        pendingDropdownSince = 0L
+        pausedForUserInput.value = false
+        lastScreenHash = ""
+        unchangedScrolls = 0
+        loadingWaits = 0
+        attemptedKeysThisJob.clear()
+        aiActionHistory.clear()
+        isRunning.value = true
+        val label = portal.replaceFirstChar { it.uppercase() }
+        liveStatusText.value = "Scanning $label for NEW jobs..."
+        addTrace("OBSERVE", "$label App Scan", "Started", "Skipping already-applied cards and opening only new jobs.", "phone", label)
+        log("Armed Direct Portal Scan on $label app (auto-skipping applied cards).")
+    }
+
     fun stopAgent(reason: String? = null) {
         isRunning.value = false
         queueMode.value = false
+        portalScanMode.value = false
         if (!reason.isNullOrBlank()) liveStatusText.value = reason.take(42)
         val current = activeJob()
         if (current != null && current.status.value == JobStatus.APPLYING) {
@@ -492,14 +621,14 @@ object AgentState {
             cur = updated
         }
 
-        // Merge jobs by URL
-        val existingByUrl = jobs.associateBy { it.jobUrl.trim().lowercase(Locale.getDefault()) }.toMutableMap()
+        // Merge jobs by normalized URL, never re-opening ALREADY_APPLIED / APPLIED / SKIPPED jobs
+        val existingByUrl = jobs.associateBy { normalizeJobUrl(it.jobUrl) }.toMutableMap()
         var mergedJobsCount = 0
         for (i in 0 until remoteJobs.length()) {
             val o = remoteJobs.optJSONObject(i) ?: continue
             val url = o.optString("jobUrl", "").trim()
             if (url.isBlank()) continue
-            val key = url.lowercase(Locale.getDefault())
+            val key = normalizeJobUrl(url)
             val stRaw = o.optString("status", "approved").lowercase(Locale.getDefault())
             val mappedStatus = when (stRaw) {
                 "applied", "submitted", "screening", "assessment", "interview", "offer" -> JobStatus.APPLIED
@@ -510,8 +639,15 @@ object AgentState {
                 "matched", "pending_approval", "draft" -> JobStatus.MATCHED
                 else -> JobStatus.APPROVED
             }
+            if (mappedStatus == JobStatus.APPLIED || mappedStatus == JobStatus.ALREADY_APPLIED || mappedStatus == JobStatus.SKIPPED) {
+                rememberExcludedUrl(url)
+            }
             val existing = existingByUrl[key]
             if (existing == null) {
+                // Skip bringing in remote "approved" copies of jobs already applied/skipped on this phone
+                if (appliedUrlHistory.contains(key) && mappedStatus == JobStatus.APPROVED) {
+                    continue
+                }
                 val item = JobItem(
                     id = o.optString("id", "sync_$i"),
                     company = o.optString("company", "Company"),
@@ -526,9 +662,15 @@ object AgentState {
                 existingByUrl[key] = item
                 mergedJobsCount++
             } else {
-                // Keep applied terminal state winning over stale approved
-                if (existing.status.value != JobStatus.APPLIED && mappedStatus == JobStatus.APPLIED) {
-                    setJobStatus(existing, JobStatus.APPLIED)
+                // Terminal states (APPLIED / ALREADY_APPLIED / SKIPPED) always win over stale APPROVED
+                val existingTerminal = existing.status.value == JobStatus.APPLIED ||
+                    existing.status.value == JobStatus.ALREADY_APPLIED
+                val remoteTerminal = mappedStatus == JobStatus.APPLIED ||
+                    mappedStatus == JobStatus.ALREADY_APPLIED
+                if (!existingTerminal && remoteTerminal) {
+                    setJobStatus(existing, mappedStatus)
+                } else if (!existingTerminal && existing.status.value != JobStatus.SKIPPED && mappedStatus == JobStatus.SKIPPED) {
+                    setJobStatus(existing, JobStatus.SKIPPED)
                 }
                 mergedJobsCount++
             }
