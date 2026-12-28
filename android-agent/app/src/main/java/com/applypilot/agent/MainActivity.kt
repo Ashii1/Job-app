@@ -657,8 +657,10 @@ private fun RulesTab(
     initialRules: CandidateRules,
     onSave: (CandidateRules) -> Unit
 ) {
-    var fullName by remember(initialRules) { mutableStateOf(initialRules.fullName) }
+    var firstName by remember(initialRules) { mutableStateOf(initialRules.firstName) }
+    var lastName by remember(initialRules) { mutableStateOf(initialRules.lastName) }
     var email by remember(initialRules) { mutableStateOf(initialRules.email) }
+    var country by remember(initialRules) { mutableStateOf(initialRules.country) }
     var phone by remember(initialRules) { mutableStateOf(initialRules.phone) }
     var exp by remember(initialRules) { mutableStateOf(initialRules.experienceYears) }
     var notice by remember(initialRules) { mutableStateOf(initialRules.noticePeriodDays) }
@@ -669,6 +671,7 @@ private fun RulesTab(
     var city by remember(initialRules) { mutableStateOf(initialRules.currentLocation) }
     var skills by remember(initialRules) { mutableStateOf(initialRules.skills) }
     var linkedin by remember(initialRules) { mutableStateOf(initialRules.linkedinUrl) }
+    var resumeText by remember(initialRules) { mutableStateOf(initialRules.resumeText) }
     var relocate by remember(initialRules) { mutableStateOf(initialRules.willingToRelocate) }
     var sponsorship by remember(initialRules) { mutableStateOf(initialRules.requiresSponsorship) }
     var savedBanner by remember { mutableStateOf(false) }
@@ -686,9 +689,15 @@ private fun RulesTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Auto-Fill Profile & Rules", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                    OutlinedTextField(value = fullName, onValueChange = { fullName = it }, label = { Text("Full Name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = firstName, onValueChange = { firstName = it }, label = { Text("First Name") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = lastName, onValueChange = { lastName = it }, label = { Text("Last Name") }, modifier = Modifier.weight(1f), singleLine = true)
+                    }
                     OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Phone") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = country, onValueChange = { country = it }, label = { Text("Country") }, modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Phone (10 digits)") }, modifier = Modifier.weight(1f), singleLine = true)
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(value = exp, onValueChange = { exp = it }, label = { Text("Exp (yrs)") }, modifier = Modifier.weight(1f), singleLine = true)
                         OutlinedTextField(value = notice, onValueChange = { notice = it }, label = { Text("Notice (days)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -702,6 +711,14 @@ private fun RulesTab(
                     OutlinedTextField(value = city, onValueChange = { city = it }, label = { Text("Current Location") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     OutlinedTextField(value = skills, onValueChange = { skills = it }, label = { Text("Skills") }, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = linkedin, onValueChange = { linkedin = it }, label = { Text("LinkedIn URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                    OutlinedTextField(
+                        value = resumeText,
+                        onValueChange = { resumeText = it },
+                        label = { Text("Plain-Text Resume (for Enter manually)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 4,
+                        maxLines = 8
+                    )
 
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("Willing to relocate / hybrid / onsite", fontSize = 13.sp)
@@ -716,8 +733,10 @@ private fun RulesTab(
                         onClick = {
                             onSave(
                                 initialRules.copy(
-                                    fullName = fullName.trim(),
+                                    firstName = firstName.trim(),
+                                    lastName = lastName.trim(),
                                     email = email.trim(),
+                                    country = country.trim(),
                                     phone = phone.trim(),
                                     experienceYears = exp.trim(),
                                     noticePeriodDays = notice.trim(),
@@ -728,6 +747,7 @@ private fun RulesTab(
                                     currentLocation = city.trim(),
                                     skills = skills.trim(),
                                     linkedinUrl = linkedin.trim(),
+                                    resumeText = resumeText.trim(),
                                     willingToRelocate = relocate,
                                     requiresSponsorship = sponsorship
                                 )

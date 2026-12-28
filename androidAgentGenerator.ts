@@ -74,10 +74,20 @@ const ANDROID_PROJECT_FILES = [
 ];
 
 function patchCandidateDefaults(agentStateKt: string, p: AndroidAgentProfileInput): string {
+  const full = (p.fullName || 'Candidate').trim();
+  const parts = full.split(/\s+/).filter(Boolean);
+  const firstName = parts[0] || 'Candidate';
+  const lastName = parts.length > 1 ? parts.slice(1).join(' ') : '';
+  const rawDigits = String(p.phone || '').replace(/[^0-9]/g, '');
+  const cleanPhone = rawDigits.length > 10 && rawDigits.startsWith('91') ? rawDigits.slice(2) : rawDigits;
+
   const replacements: Array<[RegExp, string]> = [
-    [/val fullName: String = "[^"]*"/, `val fullName: String = ${ktString(p.fullName || 'Candidate')}`],
+    [/val firstName: String = "[^"]*"/, `val firstName: String = ${ktString(firstName)}`],
+    [/val lastName: String = "[^"]*"/, `val lastName: String = ${ktString(lastName)}`],
+    [/val fullName: String = "[^"]*"/, `val fullName: String = ${ktString(full)}`],
     [/val email: String = "[^"]*"/, `val email: String = ${ktString(p.email || '')}`],
-    [/val phone: String = "[^"]*"/, `val phone: String = ${ktString(p.phone || '')}`],
+    [/val country: String = "[^"]*"/, `val country: String = ${ktString('India')}`],
+    [/val phone: String = "[^"]*"/, `val phone: String = ${ktString(cleanPhone || p.phone || '')}`],
     [/val currentLocation: String = "[^"]*"/, `val currentLocation: String = ${ktString(p.currentLocation || 'Chennai, India')}`],
     [/val preferredLocations: String = "[^"]*"/, `val preferredLocations: String = ${ktString(p.preferredLocations || 'Chennai, Bengaluru, Coimbatore, Kochi, Trivandrum')}`],
     [/val experienceYears: String = "[^"]*"/, `val experienceYears: String = ${ktString(p.totalExperienceYears ?? 3)}`],
@@ -85,7 +95,7 @@ function patchCandidateDefaults(agentStateKt: string, p: AndroidAgentProfileInpu
     [/val currentTitle: String = "[^"]*"/, `val currentTitle: String = ${ktString(p.currentTitle || 'Frontend Engineer')}`],
     [/val currentCtc: String = "[^"]*"/, `val currentCtc: String = ${ktString(p.currentCtc || '')}`],
     [/val expectedCtc: String = "[^"]*"/, `val expectedCtc: String = ${ktString(p.expectedCtc || '')}`],
-    [/val noticePeriodDays: String = "[^"]*"/, `val noticePeriodDays: String = ${ktString(p.noticePeriodDays ?? 15)}`],
+    [/val noticePeriodDays: String = "[^"]*"/, `val noticePeriodDays: String = ${ktString(p.noticePeriodDays ?? 30)}`],
     [/val skills: String = "[^"]*"/, `val skills: String = ${ktString(p.skillsText || 'React.js, Next.js, TypeScript, JavaScript')}`],
     [/val linkedinUrl: String = "[^"]*"/, `val linkedinUrl: String = ${ktString(p.linkedinUrl || '')}`],
     [/val githubUrl: String = "[^"]*"/, `val githubUrl: String = ${ktString(p.githubUrl || '')}`],

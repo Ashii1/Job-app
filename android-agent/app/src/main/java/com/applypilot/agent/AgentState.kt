@@ -42,9 +42,12 @@ data class JobItem(
 data class CandidateRules(
     val keywords: String = "React.js, Frontend, UI Developer, Next.js, TypeScript",
     val locationFilter: String = "south_india",
+    val firstName: String = "Mohamed",
+    val lastName: String = "Ashiq A",
     val fullName: String = "Mohamed Ashiq A",
     val email: String = "ashiiqash@gmail.com",
-    val phone: String = "+91-9585486743",
+    val country: String = "India",
+    val phone: String = "9585486743",
     val currentLocation: String = "Chennai, India",
     val preferredLocations: String = "Chennai, Bengaluru, Coimbatore, Kochi, Trivandrum",
     val experienceYears: String = "3.2",
@@ -52,17 +55,47 @@ data class CandidateRules(
     val currentTitle: String = "Lead UI Engineer",
     val currentCtc: String = "",
     val expectedCtc: String = "",
-    val noticePeriodDays: String = "10",
+    val noticePeriodDays: String = "30",
     val skills: String = "React.js, Next.js, TypeScript, JavaScript, Tailwind CSS, Material UI, AG Grid",
     val linkedinUrl: String = "",
     val githubUrl: String = "",
+    val resumeText: String = DEFAULT_RESUME_TEXT,
     val willingToRelocate: Boolean = true,
     val requiresSponsorship: Boolean = false
 )
 
+private const val DEFAULT_RESUME_TEXT = """MOHAMED ASHIQ A
+Frontend Engineer | React.js, Next.js, TypeScript | Fintech & Banking
+Chennai, India | +91-9585486743 | ashiiqash@gmail.com
+
+SUMMARY
+Lead UI Engineer with 3+ years of experience building banking and fintech web applications in React.js, Next.js and TypeScript. Work includes ATM/POS transaction reconciliation, debit card management and mPOS merchant portals. Mentor developers, review code and define frontend architecture and coding standards.
+
+SKILLS
+Frontend: React.js, Next.js, TypeScript, JavaScript (ES6+), HTML5, CSS3, React Hooks, State Management, Responsive Design, Cross-Browser Compatibility, Accessibility (WCAG)
+Backend: Node.js, REST API Design and Integration, MongoDB
+Libraries and tools: Tailwind CSS, Material UI, AG Grid, Formik, React Hook Form, Git
+
+EXPERIENCE
+Lead UI Engineer | Techswing Solutions | May 2026 - Present
+- Define frontend architecture and coding standards for React.js, Next.js and TypeScript banking and fintech products.
+- Mentor frontend developers and review code to keep component design consistent across product teams.
+
+Software Developer | Techswing Solutions | Jan 2024 - Apr 2026
+- Built frontend for a debit card management product covering card lifecycle, PIN configuration and card number customization.
+- Led end-to-end frontend development of mPOS merchant and operations portals with real-time transaction management.
+- Built a dispute resolution module and reusable component libraries across multiple product teams.
+
+Software Developer Intern | Sacrosys Technology | Oct 2023 - Jan 2024
+- Developed a billing web application with responsive React.js components and REST API integration.
+
+EDUCATION
+MCA | Narayanaguru College of Engineering, Anna University | 2020 - 2022 | CGPA 7.8
+BCA | Noorul Islam College of Arts and Science, MS University | 2017 - 2020 | CGPA 8.51"""
+
 object AgentState {
     private const val PREFS_NAME = "applypilot_agent_prefs"
-    private const val KEY_RULES = "candidate_rules_v2"
+    private const val KEY_RULES = "candidate_rules_v3"
     private const val KEY_JOBS = "saved_jobs_v2"
     private const val KEY_AUTO_SUBMIT = "auto_submit_v2"
 
@@ -77,6 +110,8 @@ object AgentState {
     val appliedCount = mutableStateOf(0)
     val actionCountThisJob = mutableStateOf(0)
     val scrollCountThisJob = mutableStateOf(0)
+    val resumeManualClickedThisJob = mutableStateOf(false)
+    val awaitingCountryPickThisJob = mutableStateOf(false)
     val lastSearchSummary = mutableStateOf("")
     val jobs = mutableStateListOf<JobItem>()
     val logs = mutableStateListOf<String>()
@@ -99,8 +134,11 @@ object AgentState {
             rules.value = CandidateRules(
                 keywords = o.optString("keywords", d.keywords),
                 locationFilter = o.optString("locationFilter", d.locationFilter),
+                firstName = o.optString("firstName", d.firstName),
+                lastName = o.optString("lastName", d.lastName),
                 fullName = o.optString("fullName", d.fullName),
                 email = o.optString("email", d.email),
+                country = o.optString("country", d.country),
                 phone = o.optString("phone", d.phone),
                 currentLocation = o.optString("currentLocation", d.currentLocation),
                 preferredLocations = o.optString("preferredLocations", d.preferredLocations),
@@ -113,6 +151,7 @@ object AgentState {
                 skills = o.optString("skills", d.skills),
                 linkedinUrl = o.optString("linkedinUrl", d.linkedinUrl),
                 githubUrl = o.optString("githubUrl", d.githubUrl),
+                resumeText = o.optString("resumeText", d.resumeText),
                 willingToRelocate = o.optBoolean("willingToRelocate", d.willingToRelocate),
                 requiresSponsorship = o.optBoolean("requiresSponsorship", d.requiresSponsorship)
             )
@@ -120,26 +159,33 @@ object AgentState {
     }
 
     fun saveRules(updated: CandidateRules) {
-        rules.value = updated
+        val cleaned = updated.copy(
+            fullName = "${updated.firstName.trim()} ${updated.lastName.trim()}".trim().ifBlank { updated.fullName.trim() }
+        )
+        rules.value = cleaned
         val o = JSONObject().apply {
-            put("keywords", updated.keywords)
-            put("locationFilter", updated.locationFilter)
-            put("fullName", updated.fullName)
-            put("email", updated.email)
-            put("phone", updated.phone)
-            put("currentLocation", updated.currentLocation)
-            put("preferredLocations", updated.preferredLocations)
-            put("experienceYears", updated.experienceYears)
-            put("currentCompany", updated.currentCompany)
-            put("currentTitle", updated.currentTitle)
-            put("currentCtc", updated.currentCtc)
-            put("expectedCtc", updated.expectedCtc)
-            put("noticePeriodDays", updated.noticePeriodDays)
-            put("skills", updated.skills)
-            put("linkedinUrl", updated.linkedinUrl)
-            put("githubUrl", updated.githubUrl)
-            put("willingToRelocate", updated.willingToRelocate)
-            put("requiresSponsorship", updated.requiresSponsorship)
+            put("keywords", cleaned.keywords)
+            put("locationFilter", cleaned.locationFilter)
+            put("firstName", cleaned.firstName)
+            put("lastName", cleaned.lastName)
+            put("fullName", cleaned.fullName)
+            put("email", cleaned.email)
+            put("country", cleaned.country)
+            put("phone", cleaned.phone)
+            put("currentLocation", cleaned.currentLocation)
+            put("preferredLocations", cleaned.preferredLocations)
+            put("experienceYears", cleaned.experienceYears)
+            put("currentCompany", cleaned.currentCompany)
+            put("currentTitle", cleaned.currentTitle)
+            put("currentCtc", cleaned.currentCtc)
+            put("expectedCtc", cleaned.expectedCtc)
+            put("noticePeriodDays", cleaned.noticePeriodDays)
+            put("skills", cleaned.skills)
+            put("linkedinUrl", cleaned.linkedinUrl)
+            put("githubUrl", cleaned.githubUrl)
+            put("resumeText", cleaned.resumeText)
+            put("willingToRelocate", cleaned.willingToRelocate)
+            put("requiresSponsorship", cleaned.requiresSponsorship)
         }
         prefs?.edit()?.putString(KEY_RULES, o.toString())?.apply()
     }
@@ -244,6 +290,8 @@ object AgentState {
         activeJobId.value = job.id
         actionCountThisJob.value = 0
         scrollCountThisJob.value = 0
+        resumeManualClickedThisJob.value = false
+        awaitingCountryPickThisJob.value = false
         job.status.value = JobStatus.APPLYING
         isRunning.value = true
         persistJobs()
@@ -269,16 +317,20 @@ object AgentState {
     fun answerForHint(hintRaw: String): String {
         val h = hintRaw.lowercase(Locale.getDefault())
         val r = rules.value
-        val parts = r.fullName.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        val firstName = parts.firstOrNull().orEmpty()
-        val lastName = if (parts.size > 1) parts.last() else ""
+        val digitsOnlyPhone = r.phone.replace(Regex("[^0-9]"), "").let {
+            if (it.length > 10 && it.startsWith("91")) it.substring(2) else it
+        }
 
         return when {
+            h.contains("preferred first") || h.contains("preferred name") || h.contains("first name") || h.contains("first_name") || h.contains("given name") -> r.firstName
+            h.contains("last name") || h.contains("last_name") || h.contains("surname") || h.contains("family name") -> r.lastName
+            h.contains("country code") || h.contains("dial code") || h.contains("calling code") || h.contains("phone_code") -> "+91"
+            h.contains("country") -> r.country.ifBlank { "India" }
             h.contains("email") -> r.email
-            h.contains("phone") || h.contains("mobile") || h.contains("contact number") || h.contains("whatsapp") -> r.phone
-            h.contains("first name") -> firstName
-            h.contains("last name") || h.contains("surname") -> lastName
-            h.contains("full name") || (h.contains("name") && !h.contains("company") && !h.contains("employer") && !h.contains("college") && !h.contains("university")) -> r.fullName
+            h.contains("phone") || h.contains("mobile") || h.contains("contact number") || h.contains("whatsapp") || h.contains("telephone") -> digitsOnlyPhone.ifBlank { r.phone }
+            h.contains("cover letter") -> ""
+            h.contains("resume") || h.contains("curriculum vitae") || h.contains("resume_text") -> r.resumeText
+            h.contains("full name") || (h.contains("name") && !h.contains("company") && !h.contains("employer") && !h.contains("college") && !h.contains("university") && !h.contains("file")) -> r.fullName
             (h.contains("react") || h.contains("next") || h.contains("frontend") || h.contains("front end") ||
                 h.contains("front-end") || h.contains("ui") || h.contains("javascript") || h.contains("typescript") ||
                 h.contains("tailwind") || h.contains("html") || h.contains("css")) &&
