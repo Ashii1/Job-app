@@ -1,5 +1,6 @@
 package com.applypilot.agent
 
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import java.text.SimpleDateFormat
@@ -12,7 +13,7 @@ data class JobItem(
     val platform: String,
     val jobUrl: String,
     val location: String,
-    var status: String = "Ready"
+    val status: MutableState<String> = mutableStateOf("Ready")
 )
 
 data class CandidateRules(

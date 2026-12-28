@@ -1,6 +1,7 @@
 package com.applypilot.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -43,7 +44,7 @@ class ApplyAccessibilityService : AccessibilityService() {
         if (hasAnyText(root, listOf("application sent", "applied successfully", "successfully applied", "application submitted"))) {
             val idx = AgentState.activeIndex.value
             if (idx in AgentState.jobs.indices) {
-                AgentState.jobs[idx].status = "Applied"
+                AgentState.jobs[idx].status.value = "Applied"
                 AgentState.appliedCount.value += 1
                 AgentState.log("Confirmed Applied: " + AgentState.jobs[idx].company)
             }
@@ -54,8 +55,8 @@ class ApplyAccessibilityService : AccessibilityService() {
         // 2. Skip already-applied roles cleanly.
         if (hasExactText(root, listOf("already applied", "applied"))) {
             val idx = AgentState.activeIndex.value
-            if (idx in AgentState.jobs.indices && AgentState.jobs[idx].status == "Ready") {
-                AgentState.jobs[idx].status = "Already Applied"
+            if (idx in AgentState.jobs.indices && AgentState.jobs[idx].status.value == "Ready") {
+                AgentState.jobs[idx].status.value = "Already Applied"
                 AgentState.log("Skipped already-applied role: " + AgentState.jobs[idx].company)
             }
             lastActionAt = now
@@ -75,7 +76,7 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (clickButtonMatching(root, listOf("submit application", "submit your application", "save and apply", "submit"))) {
                 val idx = AgentState.activeIndex.value
                 if (idx in AgentState.jobs.indices) {
-                    AgentState.jobs[idx].status = "Submitted"
+                    AgentState.jobs[idx].status.value = "Submitted"
                     AgentState.appliedCount.value += 1
                     AgentState.log("Clicked Submit for " + AgentState.jobs[idx].company)
                 }
@@ -118,8 +119,13 @@ class ApplyAccessibilityService : AccessibilityService() {
         if (node.className?.toString() == "android.widget.EditText" && node.isEditable) {
             val existing = node.text?.toString()?.trim().orEmpty()
             if (existing.isEmpty()) {
+                val hintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.hintText?.toString()
+                } else {
+                    null
+                }
                 val hint = listOfNotNull(
-                    node.hintText?.toString(),
+                    hintVal,
                     node.contentDescription?.toString(),
                     node.viewIdResourceName
                 ).joinToString(" ")

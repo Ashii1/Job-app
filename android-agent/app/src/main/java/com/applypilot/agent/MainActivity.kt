@@ -116,7 +116,7 @@ private fun AgentDashboard(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(job.role, fontWeight = FontWeight.SemiBold)
-                        Text("${job.company} · ${job.location} · ${job.status}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
+                        Text("${job.company} · ${job.location} · ${job.status.value}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 enabled = connected,

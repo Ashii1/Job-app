@@ -137,6 +137,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 35 SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -303,7 +309,7 @@ data class JobItem(
     val platform: String,
     val jobUrl: String,
     val location: String,
-    var status: String = "Ready"
+    val status: androidx.compose.runtime.MutableState<String> = mutableStateOf("Ready")
 )
 
 data class CandidateRules(
@@ -378,6 +384,7 @@ ${jobsKotlin}
     `package com.applypilot.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -420,7 +427,7 @@ class ApplyAccessibilityService : AccessibilityService() {
         if (hasAnyText(root, listOf("application sent", "applied successfully", "successfully applied", "application submitted"))) {
             val idx = AgentState.activeIndex.value
             if (idx in AgentState.jobs.indices) {
-                AgentState.jobs[idx].status = "Applied"
+                AgentState.jobs[idx].status.value = "Applied"
                 AgentState.appliedCount.value += 1
                 AgentState.log("Confirmed Applied: " + AgentState.jobs[idx].company)
             }
@@ -431,8 +438,8 @@ class ApplyAccessibilityService : AccessibilityService() {
         // 2. Skip already-applied roles cleanly.
         if (hasExactText(root, listOf("already applied", "applied"))) {
             val idx = AgentState.activeIndex.value
-            if (idx in AgentState.jobs.indices && AgentState.jobs[idx].status == "Ready") {
-                AgentState.jobs[idx].status = "Already Applied"
+            if (idx in AgentState.jobs.indices && AgentState.jobs[idx].status.value == "Ready") {
+                AgentState.jobs[idx].status.value = "Already Applied"
                 AgentState.log("Skipped already-applied role: " + AgentState.jobs[idx].company)
             }
             lastActionAt = now
@@ -452,7 +459,7 @@ class ApplyAccessibilityService : AccessibilityService() {
             if (clickButtonMatching(root, listOf("submit application", "submit your application", "save and apply", "submit"))) {
                 val idx = AgentState.activeIndex.value
                 if (idx in AgentState.jobs.indices) {
-                    AgentState.jobs[idx].status = "Submitted"
+                    AgentState.jobs[idx].status.value = "Submitted"
                     AgentState.appliedCount.value += 1
                     AgentState.log("Clicked Submit for " + AgentState.jobs[idx].company)
                 }
@@ -496,7 +503,7 @@ class ApplyAccessibilityService : AccessibilityService() {
             val existing = node.text?.toString()?.trim().orEmpty()
             if (existing.isEmpty()) {
                 val hint = listOfNotNull(
-                    node.hintText?.toString(),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString() else null,
                     node.contentDescription?.toString(),
                     node.viewIdResourceName
                 ).joinToString(" ")
@@ -684,7 +691,7 @@ private fun AgentDashboard(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(job.role, fontWeight = FontWeight.SemiBold)
-                        Text("\${job.company} · \${job.location} · \${job.status}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
+                        Text("\${job.company} · \${job.location} · \${job.status.value}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF475569))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 enabled = connected,
