@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "CandidateProfile": {
+      "title": "CandidateProfile",
+      "description": "Master candidate profile containing PII, compensation, experience, resume links, and auto-fill defaults isolated per authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "currentLocation": { "type": "string", "maxLength": 120 },
+        "preferredLocations": { "type": "string", "maxLength": 240 },
+        "willingToRelocate": { "type": "boolean" },
+        "headline": { "type": "string", "maxLength": 180 },
+        "summary": { "type": "string", "maxLength": 3000 },
+        "totalExperienceYears": { "type": "number" },
+        "currentCompany": { "type": "string", "maxLength": 120 },
+        "currentTitle": { "type": "string", "maxLength": 120 },
+        "currentCtc": { "type": "string", "maxLength": 60 },
+        "expectedCtc": { "type": "string", "maxLength": 60 },
+        "noticePeriodDays": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR", "USD", "EUR", "GBP"] },
+        "workAuthorization": { "type": "string", "maxLength": 160 },
+        "requiresSponsorship": { "type": "boolean" },
+        "highestDegree": { "type": "string", "maxLength": 140 },
+        "university": { "type": "string", "maxLength": 160 },
+        "graduationYear": { "type": "string", "maxLength": 10 },
+        "linkedinUrl": { "type": "string", "maxLength": 300 },
+        "naukriUrl": { "type": "string", "maxLength": 300 },
+        "indeedUrl": { "type": "string", "maxLength": 300 },
+        "githubUrl": { "type": "string", "maxLength": 300 },
+        "portfolioUrl": { "type": "string", "maxLength": 300 },
+        "resumeFileName": { "type": "string", "maxLength": 180 },
+        "resumeUrl": { "type": "string", "maxLength": 400 },
+        "resumeText": { "type": "string", "maxLength": 12000 },
+        "skillsText": { "type": "string", "maxLength": 1000 },
+        "defaultCoverLetter": { "type": "string", "maxLength": 4000 },
+        "autoPauseBeforeSubmit": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fullName", "email", "currency", "willingToRelocate", "requiresSponsorship", "autoPauseBeforeSubmit", "createdAt", "updatedAt"]
+    },
+    "ScreeningQA": {
+      "title": "ScreeningQA",
+      "description": "Reusable screening question and answer entry for auto-filling platform-specific application fields.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "question": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "keywords": { "type": "string", "maxLength": 200 },
+        "answer": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "platformScope": { "type": "string", "enum": ["all", "naukri", "linkedin", "indeed", "company"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "question", "answer", "platformScope", "createdAt", "updatedAt"]
+    },
+    "JobApplication": {
+      "title": "JobApplication",
+      "description": "Single tracked job application with platform metadata, auto-filled form fields, mandatory pre-submit approval state, and lifecycle tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "company": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "platform": { "type": "string", "enum": ["naukri", "linkedin", "indeed", "company"] },
+        "applyMode": { "type": "string", "enum": ["easy_apply", "company_website"] },
+        "atsProvider": { "type": "string", "maxLength": 60 },
+        "jobUrl": { "type": "string", "minLength": 8, "maxLength": 600 },
+        "location": { "type": "string", "maxLength": 140 },
+        "workplaceType": { "type": "string", "enum": ["remote", "hybrid", "onsite"] },
+        "salaryRange": { "type": "string", "maxLength": 100 },
+        "jobDescription": { "type": "string", "maxLength": 8000 },
+        "coverLetter": { "type": "string", "maxLength": 4000 },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "pending_approval", "changes_requested", "approved", "submitted", "screening", "assessment", "interview", "offer", "rejected", "withdrawn"]
+        },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "filledFields": { "type": "array" },
+        "totalFieldsCount": { "type": "number" },
+        "completedFieldsCount": { "type": "number" },
+        "approvalNote": { "type": "string", "maxLength": 600 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "confirmationRef": { "type": "string", "maxLength": 160 },
+        "followUpDate": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "company", "role", "platform", "applyMode", "jobUrl", "workplaceType", "status", "priority", "filledFields", "totalFieldsCount", "completedFieldsCount", "createdAt", "updatedAt"]
+    },
+    "ApplicationEvent": {
+      "title": "ApplicationEvent",
+      "description": "Immutable chronological audit event for a job application (created, auto-filled, approved, submitted, status change).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "enum": ["created", "autofilled", "edited", "approved", "changes_requested", "submitted", "status_changed", "runner_exported", "note_added"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "detail": { "type": "string", "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "applicationId", "eventType", "summary", "createdAt"]
+    },
+    "AutomationRun": {
+      "title": "AutomationRun",
+      "description": "Record of an exported Playwright automation batch or dry-run execution generated strictly from approved applications.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "runType": { "type": "string", "enum": ["playwright_bundle", "dry_run_preview", "bookmarklet"] },
+        "applicationCount": { "type": "number" },
+        "platformsSummary": { "type": "string", "maxLength": 200 },
+        "pauseBeforeSubmit": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "label", "runType", "applicationCount", "pauseBeforeSubmit", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/CandidateProfile" },
+      "description": "Owner-isolated candidate master profile (single doc id 'main')."
+    },
+    "/users/{userId}/qaBank/{qaId}": {
+      "schema": { "$ref": "#/entities/ScreeningQA" },
+      "description": "Owner-isolated reusable screening question and answer bank."
+    },
+    "/users/{userId}/applications/{appId}": {
+      "schema": { "$ref": "#/entities/JobApplication" },
+      "description": "Owner-isolated job applications across Naukri, LinkedIn, Indeed, and company websites."
+    },
+    "/users/{userId}/applications/{appId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/ApplicationEvent" },
+      "description": "Append-only audit trail events scoped to a single job application."
+    },
+    "/users/{userId}/runs/{runId}": {
+      "schema": { "$ref": "#/entities/AutomationRun" },
+      "description": "Owner-isolated history of generated automation runner bundles and previews."
+    }
+  }
+}

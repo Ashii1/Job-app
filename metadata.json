@@ -1,0 +1,6 @@
+{
+  "name": "ApplyPilot",
+  "description": "Multi-platform job application automation, mandatory pre-submit approval studio, and tracking dashboard for Naukri, LinkedIn, Indeed, and company career sites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,370 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNum(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidUrlOrEmpty(data, field, maxLen) {
+      return !(field in data) || (
+        data[field] is string &&
+        data[field].size() <= maxLen &&
+        (data[field].size() == 0 || data[field].matches('^https?://.*'))
+      );
+    }
+
+    function isValidCandidateProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'fullName', 'email', 'currency',
+          'willingToRelocate', 'requiresSponsorship', 'autoPauseBeforeSubmit',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'fullName', 'email', 'phone', 'currentLocation',
+          'preferredLocations', 'willingToRelocate', 'headline', 'summary',
+          'totalExperienceYears', 'currentCompany', 'currentTitle',
+          'currentCtc', 'expectedCtc', 'noticePeriodDays', 'currency',
+          'workAuthorization', 'requiresSponsorship', 'highestDegree',
+          'university', 'graduationYear', 'linkedinUrl', 'naukriUrl',
+          'indeedUrl', 'githubUrl', 'portfolioUrl', 'resumeFileName',
+          'resumeUrl', 'resumeText', 'skillsText', 'defaultCoverLetter',
+          'autoPauseBeforeSubmit', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        isOptStr(data, 'phone', 40) &&
+        isOptStr(data, 'currentLocation', 120) &&
+        isOptStr(data, 'preferredLocations', 240) &&
+        data.willingToRelocate is bool &&
+        isOptStr(data, 'headline', 180) &&
+        isOptStr(data, 'summary', 3000) &&
+        isOptNum(data, 'totalExperienceYears', 0, 60) &&
+        isOptStr(data, 'currentCompany', 120) &&
+        isOptStr(data, 'currentTitle', 120) &&
+        isOptStr(data, 'currentCtc', 60) &&
+        isOptStr(data, 'expectedCtc', 60) &&
+        isOptNum(data, 'noticePeriodDays', 0, 365) &&
+        data.currency in ['INR', 'USD', 'EUR', 'GBP'] &&
+        isOptStr(data, 'workAuthorization', 160) &&
+        data.requiresSponsorship is bool &&
+        isOptStr(data, 'highestDegree', 140) &&
+        isOptStr(data, 'university', 160) &&
+        isOptStr(data, 'graduationYear', 10) &&
+        isValidUrlOrEmpty(data, 'linkedinUrl', 300) &&
+        isValidUrlOrEmpty(data, 'naukriUrl', 300) &&
+        isValidUrlOrEmpty(data, 'indeedUrl', 300) &&
+        isValidUrlOrEmpty(data, 'githubUrl', 300) &&
+        isValidUrlOrEmpty(data, 'portfolioUrl', 300) &&
+        isOptStr(data, 'resumeFileName', 180) &&
+        isValidUrlOrEmpty(data, 'resumeUrl', 400) &&
+        isOptStr(data, 'resumeText', 12000) &&
+        isOptStr(data, 'skillsText', 1000) &&
+        isOptStr(data, 'defaultCoverLetter', 4000) &&
+        data.autoPauseBeforeSubmit is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScreeningQA(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'question', 'answer', 'platformScope', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'question', 'keywords', 'answer', 'platformScope', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.question is string && data.question.size() >= 2 && data.question.size() <= 300 &&
+        isOptStr(data, 'keywords', 200) &&
+        data.answer is string && data.answer.size() >= 1 && data.answer.size() <= 2000 &&
+        data.platformScope in ['all', 'naukri', 'linkedin', 'indeed', 'company'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFilledFieldsList(listVal) {
+      return listVal is list &&
+        listVal.size() <= 40 &&
+        (
+          listVal.size() == 0 ||
+          (
+            listVal[0] is map &&
+            listVal[0].keys().hasAll(['key', 'label', 'value', 'source', 'required']) &&
+            listVal[0].keys().hasOnly(['key', 'label', 'value', 'source', 'required', 'fieldType']) &&
+            listVal[0].key is string && listVal[0].key.size() <= 80 &&
+            listVal[0].label is string && listVal[0].label.size() <= 160 &&
+            listVal[0].value is string && listVal[0].value.size() <= 2000 &&
+            listVal[0].source is string && listVal[0].source.size() <= 60 &&
+            listVal[0].required is bool &&
+            (!('fieldType' in listVal[0]) || (listVal[0].fieldType is string && listVal[0].fieldType.size() <= 40))
+          )
+        );
+    }
+
+    function isValidJobApplication(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'company', 'role', 'platform', 'applyMode', 'jobUrl',
+          'workplaceType', 'status', 'priority', 'filledFields',
+          'totalFieldsCount', 'completedFieldsCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'company', 'role', 'platform', 'applyMode', 'atsProvider',
+          'jobUrl', 'location', 'workplaceType', 'salaryRange', 'jobDescription',
+          'coverLetter', 'status', 'priority', 'filledFields',
+          'totalFieldsCount', 'completedFieldsCount', 'approvalNote',
+          'approvedByUid', 'approvedAt', 'submittedAt', 'confirmationRef',
+          'followUpDate', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.company is string && data.company.size() >= 1 && data.company.size() <= 140 &&
+        data.role is string && data.role.size() >= 1 && data.role.size() <= 180 &&
+        data.platform in ['naukri', 'linkedin', 'indeed', 'company'] &&
+        data.applyMode in ['easy_apply', 'company_website'] &&
+        isOptStr(data, 'atsProvider', 60) &&
+        data.jobUrl is string && data.jobUrl.size() >= 8 && data.jobUrl.size() <= 600 && data.jobUrl.matches('^https?://.*') &&
+        isOptStr(data, 'location', 140) &&
+        data.workplaceType in ['remote', 'hybrid', 'onsite'] &&
+        isOptStr(data, 'salaryRange', 100) &&
+        isOptStr(data, 'jobDescription', 8000) &&
+        isOptStr(data, 'coverLetter', 4000) &&
+        data.status in [
+          'draft', 'pending_approval', 'changes_requested', 'approved',
+          'submitted', 'screening', 'assessment', 'interview',
+          'offer', 'rejected', 'withdrawn'
+        ] &&
+        data.priority in ['high', 'medium', 'low'] &&
+        isValidFilledFieldsList(data.filledFields) &&
+        data.totalFieldsCount is number && data.totalFieldsCount >= 0 && data.totalFieldsCount <= 40 &&
+        data.completedFieldsCount is number && data.completedFieldsCount >= 0 &&
+        data.completedFieldsCount <= data.totalFieldsCount &&
+        data.completedFieldsCount <= data.filledFields.size() &&
+        isOptStr(data, 'approvalNote', 600) &&
+        isOptStr(data, 'approvedByUid', 128) &&
+        (!('approvedAt' in data) || data.approvedAt is timestamp) &&
+        (!('submittedAt' in data) || data.submittedAt is timestamp) &&
+        isOptStr(data, 'confirmationRef', 160) &&
+        isOptStr(data, 'followUpDate', 40) &&
+        isOptStr(data, 'notes', 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidApplicationEvent(data, userId, appId) {
+      return data.keys().hasAll(['ownerId', 'applicationId', 'eventType', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'applicationId', 'eventType', 'summary', 'detail', 'createdAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.applicationId is string && data.applicationId == appId &&
+        data.eventType in [
+          'created', 'autofilled', 'edited', 'approved', 'changes_requested',
+          'submitted', 'status_changed', 'runner_exported', 'note_added'
+        ] &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300 &&
+        isOptStr(data, 'detail', 800) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAutomationRun(data, userId) {
+      return data.keys().hasAll(['ownerId', 'label', 'runType', 'applicationCount', 'pauseBeforeSubmit', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'label', 'runType', 'applicationCount', 'platformsSummary', 'pauseBeforeSubmit', 'createdAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 140 &&
+        data.runType in ['playwright_bundle', 'dry_run_preview', 'bookmarklet'] &&
+        data.applicationCount is number && data.applicationCount >= 1 && data.applicationCount <= 100 &&
+        isOptStr(data, 'platformsSummary', 200) &&
+        data.pauseBeforeSubmit is bool &&
+        data.createdAt is timestamp;
+    }
+
+    // 1. Candidate Master Profile (PII-isolated, owner-only)
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId) && docId == 'main';
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(docId) && docId == 'main' &&
+        isValidCandidateProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(docId) && docId == 'main' &&
+        isValidCandidateProfile(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'email', 'phone', 'currentLocation', 'preferredLocations',
+          'willingToRelocate', 'headline', 'summary', 'totalExperienceYears',
+          'currentCompany', 'currentTitle', 'currentCtc', 'expectedCtc',
+          'noticePeriodDays', 'currency', 'workAuthorization', 'requiresSponsorship',
+          'highestDegree', 'university', 'graduationYear', 'linkedinUrl',
+          'naukriUrl', 'indeedUrl', 'githubUrl', 'portfolioUrl',
+          'resumeFileName', 'resumeUrl', 'resumeText', 'skillsText',
+          'defaultCoverLetter', 'autoPauseBeforeSubmit', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 2. Reusable Screening Q&A Bank
+    match /users/{userId}/qaBank/{qaId} {
+      allow get: if isOwner(userId) && isValidId(qaId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(qaId) &&
+        isValidScreeningQA(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(qaId) &&
+        isValidScreeningQA(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'question', 'keywords', 'answer', 'platformScope', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(qaId);
+    }
+
+    // 3. Job Applications (Mandatory pre-submit approval state machine)
+    match /users/{userId}/applications/{appId} {
+      allow get: if isOwner(userId) && isValidId(appId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(appId) &&
+        isValidJobApplication(incoming(), userId) &&
+        incoming().status in ['draft', 'pending_approval'] &&
+        !('approvedAt' in incoming()) &&
+        !('approvedByUid' in incoming()) &&
+        !('submittedAt' in incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(appId) &&
+        isValidJobApplication(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Edit details & auto-filled fields (resets approval if modified)
+          (
+            existing().status in ['draft', 'pending_approval', 'changes_requested', 'approved'] &&
+            incoming().status in ['draft', 'pending_approval', 'changes_requested'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'company', 'role', 'platform', 'applyMode', 'atsProvider',
+              'jobUrl', 'location', 'workplaceType', 'salaryRange', 'jobDescription',
+              'coverLetter', 'priority', 'filledFields', 'totalFieldsCount',
+              'completedFieldsCount', 'followUpDate', 'notes', 'status', 'updatedAt'
+            ])
+          ) ||
+          // Action 2: Request changes / hold application before submission
+          (
+            existing().status in ['pending_approval', 'approved'] &&
+            incoming().status == 'changes_requested' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvalNote', 'updatedAt'])
+          ) ||
+          // Action 3: Explicit pre-submit human approval
+          (
+            existing().status in ['draft', 'pending_approval', 'changes_requested'] &&
+            incoming().status == 'approved' &&
+            incoming().approvedByUid == request.auth.uid &&
+            incoming().approvedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'approvalNote', 'approvedByUid', 'approvedAt',
+              'filledFields', 'totalFieldsCount', 'completedFieldsCount', 'coverLetter', 'updatedAt'
+            ])
+          ) ||
+          // Action 4: Mark submitted (ONLY allowed from approved state with recorded approval)
+          (
+            existing().status == 'approved' &&
+            ('approvedAt' in existing()) &&
+            ('approvedByUid' in existing()) &&
+            incoming().status == 'submitted' &&
+            incoming().submittedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'submittedAt', 'confirmationRef', 'notes', 'updatedAt'
+            ])
+          ) ||
+          // Action 5: Post-submission lifecycle tracking
+          (
+            existing().status in ['submitted', 'screening', 'assessment', 'interview', 'offer', 'rejected'] &&
+            incoming().status in ['submitted', 'screening', 'assessment', 'interview', 'offer', 'rejected', 'withdrawn'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'confirmationRef', 'followUpDate', 'notes', 'updatedAt'
+            ])
+          ) ||
+          // Action 6: Withdraw before submission
+          (
+            existing().status in ['draft', 'pending_approval', 'changes_requested', 'approved'] &&
+            incoming().status == 'withdrawn' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+          ) ||
+          // Action 7: Update notes/follow-up/priority on any non-withdrawn application
+          (
+            existing().status != 'withdrawn' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'followUpDate', 'priority', 'updatedAt'])
+          )
+        );
+      allow delete: if isOwner(userId) && isValidId(appId);
+
+      // Append-only audit trail events
+      match /events/{eventId} {
+        allow get: if isOwner(userId) && isValidId(appId) && isValidId(eventId);
+        allow list: if isOwner(userId) && isValidId(appId);
+        allow create: if isOwner(userId) &&
+          isValidId(appId) && isValidId(eventId) &&
+          isValidApplicationEvent(incoming(), userId, appId) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/applications/$(appId));
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // 4. Automation Runner History
+    match /users/{userId}/runs/{runId} {
+      allow get: if isOwner(userId) && isValidId(runId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(runId) &&
+        isValidAutomationRun(incoming(), userId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(runId);
+    }
+  }
+}
