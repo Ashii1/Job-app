@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">ApplyPilot Agent</string>
+    <string name="accessibility_service_label">ApplyPilot Job Apply Assistant</string>
+    <string name="accessibility_service_description">Fills your saved job application fields and advances Apply steps inside Naukri, LinkedIn, Indeed, and Chrome only when you turn the agent ON.</string>
+</resources>
