@@ -881,7 +881,8 @@ function deterministicAnswer(
   }
 
   const p = profile || {};
-  const exp = String(p.totalExperienceYears ?? 3);
+  const expNum = Number(p.totalExperienceYears ?? 3);
+  const exp = String(Number.isFinite(expNum) ? Math.max(0, Math.floor(expNum)) : 3);
 
   // 2. Numeric / direct profile rules
   if (/\b(react|next\.?js|frontend|front-end|ui|javascript|typescript)\b/.test(q) && /how many|years|exp/.test(q)) {
@@ -969,6 +970,7 @@ const decideActionSchema = z.object({
     portal: z.string().max(40).default('Portal'),
     pageType: z.string().max(40).default('unknown'),
     headings: z.array(z.string().max(160)).max(12).default([]),
+    errors: z.array(z.string().max(160)).max(10).default([]),
     elements: z
       .array(
         z.object({
@@ -976,6 +978,7 @@ const decideActionSchema = z.object({
           kind: z.enum(['input', 'button', 'option', 'text']),
           label: z.string().max(160),
           value: z.string().max(160).optional(),
+          error: z.string().max(140).optional(),
           checked: z.boolean().optional(),
         })
       )
@@ -1041,6 +1044,8 @@ app.post('/api/agent/decide-action', async (req, res) => {
     '- NEVER click delete, sign out, log out, withdraw, cancel, report, share, or unsubscribe.',
     '- For click or fill, elementId MUST match an id in snapshot.elements; otherwise use 0.',
     '- For fill, provide the exact value from the candidate profile (leave empty if unknown).',
+    '- For "years of experience" numeric questions, ALWAYS use a whole integer (e.g. "3", never decimals like "3.2" or "3.2666").',
+    '- If any element has an inline validation error (e.g. "Invalid input"), fix that element FIRST before clicking Next, Review, or Submit.',
     '- Only choose scroll_down if no actionable input, option, or Apply/Next/Review/Submit button is visible.',
     '- Keep reason under 12 words.',
   ].join('\n');

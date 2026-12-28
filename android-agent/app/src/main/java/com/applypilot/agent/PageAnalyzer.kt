@@ -29,7 +29,8 @@ data class PageElement(
     val viewId: String,
     val bounds: Rect,
     val node: AccessibilityNodeInfo,
-    val clickableTarget: AccessibilityNodeInfo?
+    val clickableTarget: AccessibilityNodeInfo?,
+    val errorMessage: String = ""
 )
 
 data class PageSnapshot(
@@ -40,6 +41,7 @@ data class PageSnapshot(
     val buttons: List<PageElement>,
     val options: List<PageElement>,
     val headings: List<String>,
+    val errorMessages: List<String> = emptyList(),
     val screenHash: String
 ) {
     fun portalLabel(): String = when {
@@ -63,6 +65,7 @@ data class PageSnapshot(
                     put("kind", el.kind.name.lowercase(Locale.getDefault()))
                     put("label", el.label.take(120))
                     if (el.currentValue.isNotBlank()) put("value", el.currentValue.take(80))
+                    if (el.errorMessage.isNotBlank()) put("error", el.errorMessage.take(100))
                     if (el.checked) put("checked", true)
                 }
             )
@@ -71,6 +74,7 @@ data class PageSnapshot(
             put("portal", portalLabel())
             put("pageType", pageType.name.lowercase(Locale.getDefault()))
             put("headings", JSONArray(headings.take(10)))
+            put("errors", JSONArray(errorMessages.take(8)))
             put("elements", elsArr)
         }
     }
@@ -207,21 +211,20 @@ object PageAnalyzer {
 
         walk(root, 0)
 
-        // Spatial label enrichment for INPUTs with weak/empty direct labels:
-        // picks the nearest label immediately above or to the left by Rect geometry
-        // (prevents Greenhouse Country * from stealing Phone *).
+        // Spatial label & inline validation error enrichment for INPUTs:
+        // picks the nearest label above/left AND any red error text directly below the input.
         val inputRects = elements.filter { it.kind == ElementKind.INPUT }.map { it.bounds }
+        val errorNodes = rawTextNodes.filter { (txt, _) -> isValidationErrorText(txt) }
         val enriched = elements.map { el ->
             if (el.kind != ElementKind.INPUT) return@map el
             val spatial = findSpatialLabelForInput(el.bounds, rawTextNodes, inputRects)
-            val combined = if (el.label.isBlank()) spatial else "${el.label} $spatial".trim()
-            if (el.label.isBlank() && spatial.isNotBlank()) {
-                el.copy(label = spatial)
-            } else if (spatial.isNotBlank() && el.label.length < 4) {
-                el.copy(label = combined)
-            } else {
-                el
+            val errMsg = findSpatialErrorForInput(el.bounds, errorNodes)
+            val nextLabel = when {
+                el.label.isBlank() && spatial.isNotBlank() -> spatial
+                spatial.isNotBlank() && el.label.length < 4 -> "${el.label} $spatial".trim()
+                else -> el.label
             }
+            el.copy(label = nextLabel, errorMessage = errMsg)
         }
 
         val inputs = enriched.filter { it.kind == ElementKind.INPUT }
@@ -229,9 +232,14 @@ object PageAnalyzer {
         val options = enriched.filter { it.kind == ElementKind.OPTION }
         val allTextLow = rawTextNodes.joinToString(" | ") { it.first }.lowercase(Locale.getDefault())
         val buttonLabelsLow = buttons.map { it.label.lowercase(Locale.getDefault()) }
+        val errorMessages = errorNodes.map { it.first }.distinct()
 
         val pageType = classifyPage(hasPassword, allTextLow, buttonLabelsLow, inputs.size, visited)
-        val screenHash = (allTextLow.take(400) + "|" + buttonLabelsLow.take(12).joinToString(",") + "|" + inputs.joinToString(",") { "${it.label}:${it.currentValue.take(12)}" }).hashCode().toString()
+        val screenHash = (
+            allTextLow.take(400) + "|" +
+                buttonLabelsLow.take(12).joinToString(",") + "|" +
+                inputs.joinToString(",") { "${it.label}:${it.currentValue.take(12)}:${it.errorMessage.take(12)}" }
+            ).hashCode().toString()
 
         return PageSnapshot(
             packageName = packageName,
@@ -241,6 +249,7 @@ object PageAnalyzer {
             buttons = buttons,
             options = options,
             headings = headings,
+            errorMessages = errorMessages,
             screenHash = screenHash
         )
     }
@@ -297,9 +306,21 @@ object PageAnalyzer {
         }
 
         val hasSubmitOrResume = buttonLabelsLow.any {
-            it.contains("submit application") || it.contains("submit your application") || it == "submit" || it == "review your application"
-        } || allTextLow.contains("resume/cv") || allTextLow.contains("apply for this job")
+            it.contains("submit application") ||
+                it.contains("submit your application") ||
+                it == "submit" ||
+                it == "review" ||
+                it == "review your application"
+        } ||
+            allTextLow.contains("resume/cv") ||
+            allTextLow.contains("apply for this job") ||
+            allTextLow.contains("additional questions") ||
+            allTextLow.contains("invalid input") ||
+            Regex("""\b\d+\s*/\s*\d+\s*pages?\b""").containsMatchIn(allTextLow)
 
+        if (inputCount >= 1 && (hasSubmitOrResume || buttonLabelsLow.any { it == "next" || it == "continue" || it == "review" })) {
+            return PageType.APPLICATION_FORM
+        }
         if (inputCount >= 2 || hasSubmitOrResume) return PageType.APPLICATION_FORM
 
         val hasApplyBtn = buttonLabelsLow.any {
@@ -386,6 +407,53 @@ object PageAnalyzer {
         return parts.joinToString(" ").trim()
     }
 
+    private fun isValidationErrorText(txt: String): Boolean {
+        val l = txt.trim().lowercase(Locale.getDefault())
+        if (l.length !in 4..120) return false
+        return l.contains("invalid input") ||
+            l.contains("invalid email") ||
+            l.contains("invalid phone") ||
+            l.contains("invalid url") ||
+            l.contains("invalid number") ||
+            l.contains("enter a whole number") ||
+            l.contains("must be a whole number") ||
+            l.contains("whole number") ||
+            l.contains("no decimal") ||
+            l.contains("must be an integer") ||
+            l.contains("enter a valid") ||
+            l.contains("please enter a valid") ||
+            l.contains("must be a number") ||
+            l.contains("only numbers") ||
+            l.contains("numeric value") ||
+            l.contains("this field is required") ||
+            l.contains("field is required") ||
+            l.contains("answer is required") ||
+            l.contains("cannot be empty") ||
+            l.contains("make a selection") ||
+            l.contains("please answer") ||
+            l.contains("please select an option")
+    }
+
+    private fun findSpatialErrorForInput(
+        inputRect: Rect,
+        errorNodes: List<Pair<String, Rect>>
+    ): String {
+        var bestText = ""
+        var bestGap = Int.MAX_VALUE
+        for ((txt, er) in errorNodes) {
+            val hOverlap = minOf(inputRect.right, er.right) - maxOf(inputRect.left, er.left)
+            val gapBelow = er.top - inputRect.bottom
+            if (gapBelow in -12..140 && hOverlap > 0) {
+                val dist = kotlin.math.abs(gapBelow)
+                if (dist < bestGap) {
+                    bestGap = dist
+                    bestText = txt
+                }
+            }
+        }
+        return bestText
+    }
+
     private fun findSpatialLabelForInput(
         inputRect: Rect,
         textNodes: List<Pair<String, Rect>>,
@@ -396,6 +464,7 @@ object PageAnalyzer {
 
         for ((txt, tr) in textNodes) {
             if (txt.length > 90) continue
+            if (isValidationErrorText(txt)) continue
             val low = txt.trim().lowercase(Locale.getDefault())
             if (
                 low == "attach" ||

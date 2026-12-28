@@ -192,7 +192,31 @@ class ApplyAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 6. Smart fill empty OR mis-filled INPUT fields using spatial labels.
+        // 5.5. PRIORITY: Repair any field showing a validation error (e.g. LinkedIn "Invalid input" on decimal 3.2666!).
+        for (input in snapshot.inputs) {
+            if (input.errorMessage.isNotBlank()) {
+                val repaired = repairValueForError(input)
+                if (repaired != null && repaired != input.currentValue) {
+                    val repairKey = "repair:${input.label.lowercase(Locale.getDefault()).take(24)}:$repaired"
+                    if (!AgentState.attemptedKeysThisJob.contains(repairKey)) {
+                        AgentState.attemptedKeysThisJob.add(repairKey)
+                        AgentState.actionCountThisJob.value += 1
+                        val shortName = input.label.take(20).ifBlank { "field" }
+                        updateStatus("Fixing $shortName -> $repaired")
+                        AgentState.log("[${snapshot.portalLabel()}] Error '${input.errorMessage}' on '$shortName' (was '${input.currentValue}') -> updating to '$repaired'.")
+                        fillElement(input, repaired)
+                        if (input.label.lowercase(Locale.getDefault()).contains("country") &&
+                            !input.label.lowercase(Locale.getDefault()).contains("code")
+                        ) {
+                            AgentState.awaitingCountryPickThisJob.value = true
+                        }
+                        return
+                    }
+                }
+            }
+        }
+
+        // 6. Smart fill empty, placeholder, decimal-year, OR mis-filled INPUT fields using spatial labels.
         for (input in snapshot.inputs) {
             val labelLow = input.label.lowercase(Locale.getDefault())
             val ans = AgentState.answerForHint(input.label)
@@ -207,7 +231,7 @@ class ApplyAccessibilityService : AccessibilityService() {
                 AgentState.actionCountThisJob.value += 1
                 val shortName = input.label.take(22).ifBlank { "field" }
                 updateStatus("Filling $shortName...")
-                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType}: Filling '$shortName'.")
+                AgentState.log("[${snapshot.portalLabel()}] ${snapshot.pageType}: Filling '$shortName' -> '$ans'.")
                 fillElement(input, ans)
                 if (labelLow.contains("country") && !labelLow.contains("code")) {
                     AgentState.awaitingCountryPickThisJob.value = true
@@ -501,6 +525,61 @@ class ApplyAccessibilityService : AccessibilityService() {
         }, 500L)
     }
 
+    private fun repairValueForError(input: PageElement): String? {
+        val labelLow = input.label.lowercase(Locale.getDefault())
+        val current = input.currentValue.trim()
+        val r = AgentState.rules.value
+        val errLow = input.errorMessage.lowercase(Locale.getDefault())
+
+        // 1. Numeric / decimal validation error (e.g., LinkedIn Easy Apply "3.2666" -> "3").
+        val isNumericQuestion = labelLow.contains("year") ||
+            labelLow.contains("how many") ||
+            labelLow.contains("experience") ||
+            labelLow.contains("notice") ||
+            Regex("""^\d+\.\d+$""").matches(current)
+        if (isNumericQuestion && (current.contains(".") || errLow.contains("invalid") || errLow.contains("whole") || errLow.contains("integer") || errLow.contains("number"))) {
+            val candidate = if (labelLow.contains("notice")) {
+                Regex("""\d+""").find(r.noticePeriodDays)?.value ?: "30"
+            } else {
+                AgentState.wholeNumberYears(current.ifBlank { r.experienceYears })
+            }
+            if (candidate != current) return candidate
+        }
+
+        // 2. Phone / mobile error -> clean 10 digits only.
+        if (labelLow.contains("phone") || labelLow.contains("mobile") || labelLow.contains("whatsapp")) {
+            val digits = r.phone.replace(Regex("[^0-9]"), "").let {
+                if (it.length > 10 && it.startsWith("91")) it.substring(2) else it
+            }
+            if (digits.isNotBlank() && digits != current) return digits
+        }
+
+        // 3. Email error -> trimmed profile email.
+        if (labelLow.contains("email") && r.email.isNotBlank() && r.email != current) {
+            return r.email.trim()
+        }
+
+        // 4. Country error -> clean country name without phone digits.
+        if (labelLow.contains("country") && !labelLow.contains("code")) {
+            return r.country.ifBlank { "India" }
+        }
+
+        // 5. CTC / salary error -> digits only.
+        if (labelLow.contains("ctc") || labelLow.contains("salary") || labelLow.contains("compensation")) {
+            val digitsOnly = current.replace(Regex("[^0-9]"), "")
+            if (digitsOnly.isNotBlank() && digitsOnly != current) return digitsOnly
+        }
+
+        // 6. URL error -> ensure https:// prefix.
+        if (labelLow.contains("linkedin") || labelLow.contains("github") || labelLow.contains("url") || labelLow.contains("website")) {
+            if (current.isNotBlank() && !current.startsWith("http")) return "https://$current"
+        }
+
+        // 7. Generic fallback from saved rules.
+        val fromRules = AgentState.answerForHint(input.label)
+        return fromRules.takeIf { it.isNotBlank() && it != current }
+    }
+
     private fun shouldRepairMisfilledValue(labelLow: String, existing: String, desired: String): Boolean {
         if (existing.isEmpty() || existing == desired) return false
         val fullNameLow = AgentState.rules.value.fullName.lowercase(Locale.getDefault())
@@ -511,6 +590,12 @@ class ApplyAccessibilityService : AccessibilityService() {
             return true
         }
         if (labelLow.contains("country") && !labelLow.contains("code") && existing.any { it.isDigit() }) {
+            return true
+        }
+        // LinkedIn Easy Apply rejects decimal numbers (like "3.2666" or "3.2") in experience fields.
+        if ((labelLow.contains("year") || labelLow.contains("how many") || labelLow.contains("experience")) &&
+            Regex("""^\d+\.\d+$""").matches(existing.trim())
+        ) {
             return true
         }
         return false

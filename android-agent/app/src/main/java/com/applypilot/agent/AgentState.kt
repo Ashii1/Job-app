@@ -355,12 +355,24 @@ object AgentState {
         if (logs.size > 50) logs.removeAt(logs.lastIndex)
     }
 
+    fun wholeNumberYears(raw: String): String {
+        val cleaned = raw.trim()
+        val num = Regex("""\d+(\.\d+)?""").find(cleaned)?.value?.toDoubleOrNull()
+        return if (num != null) {
+            kotlin.math.floor(num).toInt().coerceIn(0, 40).toString()
+        } else {
+            "3"
+        }
+    }
+
     fun answerForHint(hintRaw: String): String {
         val h = hintRaw.lowercase(Locale.getDefault())
         val r = rules.value
+        val intYears = wholeNumberYears(r.experienceYears)
         val digitsOnlyPhone = r.phone.replace(Regex("[^0-9]"), "").let {
             if (it.length > 10 && it.startsWith("91")) it.substring(2) else it
         }
+        val skillsHay = "${r.skills} ${r.resumeText}".lowercase(Locale.getDefault())
 
         return when {
             h.contains("preferred first") || h.contains("preferred name") || h.contains("first name") || h.contains("first_name") || h.contains("given name") -> r.firstName
@@ -372,13 +384,28 @@ object AgentState {
             h.contains("cover letter") -> ""
             h.contains("resume") || h.contains("curriculum vitae") || h.contains("resume_text") -> r.resumeText
             h.contains("full name") || (h.contains("name") && !h.contains("company") && !h.contains("employer") && !h.contains("college") && !h.contains("university") && !h.contains("file")) -> r.fullName
-            (h.contains("react") || h.contains("next") || h.contains("frontend") || h.contains("front end") ||
-                h.contains("front-end") || h.contains("ui") || h.contains("javascript") || h.contains("typescript") ||
-                h.contains("tailwind") || h.contains("html") || h.contains("css")) &&
-                (h.contains("year") || h.contains("exp") || h.contains("how many")) -> r.experienceYears
-            h.contains("total exp") || h.contains("years of exp") || h.contains("overall exp") || h.contains("relevant exp") || h.contains("experience") -> r.experienceYears
+            h.contains("how many") && (h.contains("year") || h.contains("experience") || h.contains("exp")) -> {
+                val coreTech = listOf(
+                    "react", "next", "frontend", "front end", "front-end", "ui",
+                    "javascript", "typescript", "html", "css", "tailwind", "node",
+                    "rest", "api", "mongodb", "git", "material ui", "ag grid",
+                    "formik", "hook", "web", "software", "wcag", "accessibility",
+                    "fintech", "banking", "state management", "responsive", "redux"
+                )
+                val knownSkillMentioned = coreTech.any { h.contains(it) } ||
+                    r.skills.split(",").map { it.trim().lowercase(Locale.getDefault()) }.any { it.length >= 2 && h.contains(it) }
+                if (knownSkillMentioned || h.contains("work experience") && !h.contains("with ")) {
+                    intYears
+                } else {
+                    // Check if a skill name after "with " appears in the candidate's resume text.
+                    val topic = Regex("""(?:with|in|of)\s+([a-z0-9.#+/\- ]{2,28})""").find(h)?.groupValues?.get(1)?.trim().orEmpty()
+                    val firstWord = topic.split(" ").firstOrNull().orEmpty().trim('?', '.', ',')
+                    if (firstWord.length >= 2 && skillsHay.contains(firstWord)) intYears else "0"
+                }
+            }
+            h.contains("total exp") || h.contains("years of exp") || h.contains("years of work") || h.contains("overall exp") || h.contains("relevant exp") || h.contains("experience") -> intYears
             h.contains("notice") || h.contains("how soon") || h.contains("join in") || h.contains("availability to join") ->
-                if (r.noticePeriodDays == "0") "Immediate" else r.noticePeriodDays
+                if (r.noticePeriodDays == "0") "0" else Regex("""\d+""").find(r.noticePeriodDays)?.value ?: r.noticePeriodDays
             h.contains("current ctc") || h.contains("current salary") || h.contains("current compensation") || h.contains("present ctc") -> r.currentCtc
             h.contains("expected ctc") || h.contains("expected salary") || h.contains("expected compensation") || h.contains("salary expectation") -> r.expectedCtc
             h.contains("current company") || h.contains("current employer") || h.contains("present company") || h.contains("organization") -> r.currentCompany
@@ -405,6 +432,9 @@ object AgentState {
         val q = questionRaw.lowercase(Locale.getDefault())
         val r = rules.value
         return when {
+            q.contains("phd") || q.contains("doctorate") -> "No"
+            q.contains("bachelor") || q.contains("master") || q.contains("bca") || q.contains("mca") ||
+                q.contains("completed the following level of education") || q.contains("degree") -> "Yes"
             q.contains("sponsor") || q.contains("visa") || q.contains("work permit") ->
                 if (r.requiresSponsorship) "Yes" else "No"
             q.contains("authorized") || q.contains("legally") || q.contains("eligible to work") -> "Yes"
