@@ -19,7 +19,8 @@ import {
   storeApprovalHash,
   type JobIntelligenceResult,
 } from '../lib/jobIntelligence';
-import type { CandidateProfile, JobApplication } from '../types';
+import { AIAgentStudio } from './AIAgentStudio';
+import type { CandidateProfile, JobApplication, ScreeningQA } from '../types';
 
 interface SourceStatus {
   id: string;
@@ -100,6 +101,7 @@ interface TestWorkflowResultItem {
 interface IntelligenceHubViewProps {
   userId: string;
   profile: CandidateProfile | null;
+  qaBank: ScreeningQA[];
   applications: JobApplication[];
   onRefresh: () => Promise<void>;
   onOpenProfile: () => void;
@@ -123,6 +125,7 @@ const WEIGHT_BARS: Array<{
 export function IntelligenceHubView({
   userId,
   profile,
+  qaBank,
   applications,
   onRefresh,
   onOpenProfile,
@@ -263,6 +266,17 @@ export function IntelligenceHubView({
 
   return (
     <div className="space-y-6">
+      {/* Real Gemini AI Agent Studio — Deep Job Analysis & Screening Q&A Solver */}
+      <AIAgentStudio
+        userId={userId}
+        profile={profile}
+        qaBank={qaBank}
+        applications={applications}
+        onRefresh={onRefresh}
+        onAuditUpdated={loadOrchestratorState}
+        onOpenProfile={onOpenProfile}
+      />
+
       {/* Top Orchestrator & 8x Daily IST Scheduler Card */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">

@@ -89,7 +89,7 @@ app.get('/api/agent/status', (_req, res) => {
   res.json({
     ok: true,
     aiReady: Boolean(geminiClient),
-    model: geminiClient ? 'gemini-helium' : 'unavailable',
+    model: geminiClient ? 'gemini-3.5-flash-lite' : 'unavailable',
   });
 });
 
@@ -1362,8 +1362,16 @@ const answerQuestionSchema = z.object({
       skillsText: z.string().max(1000).optional(),
       linkedinUrl: z.string().max(300).optional(),
       githubUrl: z.string().max(300).optional(),
+      resumeText: z.string().max(8000).optional(),
       willingToRelocate: z.boolean().optional(),
       requiresSponsorship: z.boolean().optional(),
+    })
+    .optional(),
+  jobContext: z
+    .object({
+      company: z.string().max(160).optional(),
+      role: z.string().max(180).optional(),
+      jobDescription: z.string().max(6000).optional(),
     })
     .optional(),
   qaBank: z
@@ -1458,28 +1466,51 @@ app.post('/api/agent/answer-question', async (req, res) => {
 
   try {
     const p = parsed.data.profile || {};
-    const prompt = `Answer this job application screening question concisely (max 15 words, plain text, no quotes or preamble). If it asks for a number of years, reply with just a number. Candidate: ${p.fullName || 'Frontend Engineer'}, ${p.totalExperienceYears ?? 3} years experience, ${p.currentTitle || 'Lead UI Engineer'}, skills: ${p.skillsText || 'React.js, Next.js, TypeScript'}, location: ${p.currentLocation || 'Chennai, India'}, CTC: ${p.currentCtc || ''}, Expected: ${p.expectedCtc || ''}, Notice: ${p.noticePeriodDays ?? 15} days. Question: ${parsed.data.question}`;
+    const jc = parsed.data.jobContext || {};
+    const prompt = [
+      'Answer this job application screening question accurately using ONLY the verified candidate profile and resume below.',
+      'Rules: never invent skills, degrees, employers, or years of experience. If asking for years of experience, output a whole integer only. If the required fact is missing, return an empty string. Keep answers concise (1 sentence max, or exact number/short phrase), plain text, no quotes.',
+      `Candidate: ${p.fullName || 'Candidate'}, ${p.totalExperienceYears ?? 0} real years experience, ${p.currentTitle || ''} at ${p.currentCompany || ''}, skills: ${p.skillsText || ''}, location: ${p.currentLocation || ''}, preferred: ${p.preferredLocations || ''}, degree: ${p.highestDegree || ''} (${p.university || ''} ${p.graduationYear || ''}), CTC: ${p.currentCtc || 'not listed'}, Expected: ${p.expectedCtc || 'not listed'}, Notice: ${p.noticePeriodDays ?? 0} days, relocate: ${p.willingToRelocate === false ? 'No' : 'Yes'}, sponsorship: ${p.requiresSponsorship ? 'Yes' : 'No'}.`,
+      p.resumeText ? `Resume:\n${p.resumeText.slice(0, 4500)}` : '',
+      jc.company || jc.role ? `Target Job: ${jc.role || ''} at ${jc.company || ''}` : '',
+      jc.jobDescription ? `Job Description:\n${jc.jobDescription.slice(0, 2000)}` : '',
+      `Question: ${parsed.data.question}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const interaction = await Promise.race([
       geminiClient.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         input: prompt,
+        generation_config: { thinking_level: 'minimal' },
         store: false,
       }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 15000)),
     ]);
 
-    let text = '';
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text' && block.text) text += block.text;
+    let text = interaction.output_text || '';
+    if (!text) {
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text' && block.text) text += block.text;
+          }
         }
       }
     }
-    res.json({ answer: text.trim().slice(0, 240), source: text.trim() ? 'gemini_ai' : 'none' });
-  } catch {
-    res.json({ answer: '', source: 'unavailable' });
+    const clean = text.trim().slice(0, 400);
+    res.json({ answer: clean, source: clean ? 'gemini_ai' : 'none' });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const isRateLimit = msg.includes('429') || msg.toLowerCase().includes('quota') || msg.toLowerCase().includes('resource_exhausted');
+    res.status(isRateLimit ? 429 : 503).json({
+      answer: '',
+      source: 'unavailable',
+      error: isRateLimit
+        ? 'Gemini quota reached. Try again shortly or upgrade your API key in Settings > Secrets.'
+        : 'AI answering service is temporarily unavailable.',
+    });
   }
 });
 
@@ -4510,6 +4541,479 @@ app.post('/api/orchestrator/test-workflow', (req, res) => {
   saveOrchestratorState();
 
   res.json({ ok: true, run, results });
+});
+
+function extractInteractionText(interaction: {
+  output_text?: string;
+  steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+}): string {
+  if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  let out = '';
+  for (const step of interaction.steps ?? []) {
+    if (step.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block.type === 'text' && block.text) out += block.text;
+      }
+    }
+  }
+  return out.trim();
+}
+
+function safeParseJson<T>(raw: string): T {
+  let clean = raw.trim();
+  const fence = clean.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence && fence[1]) {
+    clean = fence[1].trim();
+  }
+  return JSON.parse(clean) as T;
+}
+
+function classifyGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const low = raw.toLowerCase();
+  if (low.includes('429') || low.includes('resource_exhausted') || low.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Gemini rate limit or quota reached. Please wait a moment or check your billing-enabled API key in Settings > Secrets.',
+    };
+  }
+  if (low.includes('403') || low.includes('permission_denied') || low.includes('api_key_invalid')) {
+    return {
+      status: 403,
+      message: 'Gemini API key was rejected. Please verify your key in Settings > Secrets.',
+    };
+  }
+  if (low.includes('timeout')) {
+    return {
+      status: 504,
+      message: 'Gemini took too long to analyze this request. Please retry.',
+    };
+  }
+  return {
+    status: 502,
+    message: 'Gemini could not complete this analysis right now. Please retry.',
+  };
+}
+
+const agentProfilePayloadSchema = z.object({
+  fullName: z.string().max(120).optional().default(''),
+  email: z.string().max(160).optional().default(''),
+  phone: z.string().max(40).optional().default(''),
+  currentLocation: z.string().max(120).optional().default(''),
+  preferredLocations: z.string().max(240).optional().default(''),
+  totalExperienceYears: z.number().min(0).max(60).optional().default(0),
+  currentCompany: z.string().max(120).optional().default(''),
+  currentTitle: z.string().max(120).optional().default(''),
+  currentCtc: z.string().max(60).optional().default(''),
+  expectedCtc: z.string().max(60).optional().default(''),
+  noticePeriodDays: z.number().min(0).max(365).optional().default(0),
+  highestDegree: z.string().max(140).optional().default(''),
+  university: z.string().max(160).optional().default(''),
+  graduationYear: z.string().max(20).optional().default(''),
+  skillsText: z.string().max(1200).optional().default(''),
+  resumeText: z.string().max(12000).optional().default(''),
+  workAuthorization: z.string().max(160).optional().default(''),
+  willingToRelocate: z.boolean().optional().default(true),
+  requiresSponsorship: z.boolean().optional().default(false),
+  linkedinUrl: z.string().max(300).optional().default(''),
+  githubUrl: z.string().max(300).optional().default(''),
+});
+
+const agentQaItemSchema = z.object({
+  question: z.string().max(300),
+  keywords: z.string().max(200).optional().default(''),
+  answer: z.string().max(1200),
+});
+
+const analyzeJobSchema = z.object({
+  job: z.object({
+    company: z.string().min(1).max(160),
+    role: z.string().min(1).max(200),
+    location: z.string().max(160).optional().default(''),
+    salaryRange: z.string().max(120).optional().default(''),
+    platform: z.string().max(40).optional().default('company'),
+    jobUrl: z.string().max(600).optional().default(''),
+    jobDescription: z.string().min(10).max(10000),
+  }),
+  profile: agentProfilePayloadSchema,
+  qaBank: z.array(agentQaItemSchema).max(60).optional().default([]),
+  targetSalaryLabel: z.string().max(80).optional().default('₹7–10 LPA'),
+  preferredTargetLocations: z.string().max(200).optional().default('Bangalore, Chennai, Coimbatore, Remote'),
+});
+
+app.post('/api/agent/analyze-job', async (req, res) => {
+  const parsed = analyzeJobSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please provide a valid job title, company, and job description (at least 10 characters).' });
+    return;
+  }
+  if (!geminiClient) {
+    res.status(503).json({ error: 'Gemini AI is not configured on the server. Check GEMINI_API_KEY in Settings > Secrets.' });
+    return;
+  }
+
+  const { job, profile, qaBank, targetSalaryLabel, preferredTargetLocations } = parsed.data;
+  const systemInstruction = [
+    'You are JobPilot AI — a disciplined multi-agent job application orchestrator operating in strict factual mode.',
+    'Coordinate three analysis agents and return JSON:',
+    '1. Job Analyzer: extract real must-have skills, nice-to-have skills, minimum years required, education required, salary mentioned, 1-2 sentence role summary, and 3-4 key responsibilities.',
+    '2. Eligibility Agent: decide mandatory eligibility independently of score. Compare strictly against candidate REAL verified experience, degree, work authorization, and core stack. NEVER override a mandatory gap (e.g., JD requires 7+ years and candidate has 3.2 years -> eligible=false).',
+    '3. Matching Agent: score out of 100 using exact category caps: technicalSkills (0-30), experience (0-20), jobTitleRelevance (0-15), salary (0-15 against target), location (0-10 against preferred locations), education (0-10).',
+    'Also list concise strengths, gaps, interviewRisks, and missingInfoWarnings.',
+  ].join('\n');
+
+  const draftInstruction = [
+    'Coordinate three application drafting agents using ONLY REAL verified facts from candidateVerifiedProfile (never invent skills, employers, metrics, or extra years of experience):',
+    '1. Resume Agent: tailored headline, 2-sentence tailored summary, and 3-4 concise highlighted bullets rewritten from real resume experience.',
+    '2. Cover Letter Agent: crisp, human, job-specific cover letter (110-160 words) for this company and role.',
+    '3. Screening Answer Agent: draft 4 likely screening questions for this exact role (e.g. relevant React years as whole integer, notice period, CTC/location fit, one role-specific technical question). Cite exact profile/resume evidence. If a fact is missing, set confidence="needs_input" and warn clearly.',
+  ].join('\n');
+
+  const input = JSON.stringify({
+    targetPreferences: {
+      expectedSalary: targetSalaryLabel,
+      preferredLocations: preferredTargetLocations,
+    },
+    job: {
+      ...job,
+      jobDescription: job.jobDescription.slice(0, 6000),
+    },
+    candidateVerifiedProfile: {
+      ...profile,
+      resumeText: profile.resumeText.slice(0, 6000),
+    },
+    savedQABank: qaBank.slice(0, 20),
+  });
+
+  try {
+    const withTimeout = <T,>(promise: Promise<T>, ms: number) =>
+      Promise.race([
+        promise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+      ]);
+
+    const [evalInteraction, draftInteraction] = await Promise.all([
+      withTimeout(
+        geminiClient.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          system_instruction: systemInstruction,
+          input,
+          generation_config: { thinking_level: 'minimal' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                extractedRequirements: {
+                  type: 'object',
+                  properties: {
+                    roleSummary: { type: 'string' },
+                    mustHaveSkills: { type: 'array', items: { type: 'string' } },
+                    niceToHaveSkills: { type: 'array', items: { type: 'string' } },
+                    minYearsRequired: { type: 'string' },
+                    educationRequired: { type: 'string' },
+                    salaryMentioned: { type: 'string' },
+                    keyResponsibilities: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: [
+                    'roleSummary',
+                    'mustHaveSkills',
+                    'niceToHaveSkills',
+                    'minYearsRequired',
+                    'educationRequired',
+                    'salaryMentioned',
+                    'keyResponsibilities',
+                  ],
+                },
+                eligibility: {
+                  type: 'object',
+                  properties: {
+                    eligible: { type: 'boolean' },
+                    verdict: { type: 'string' },
+                    reasons: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['eligible', 'verdict', 'reasons'],
+                },
+                scores: {
+                  type: 'object',
+                  properties: {
+                    technicalSkills: { type: 'integer' },
+                    experience: { type: 'integer' },
+                    jobTitleRelevance: { type: 'integer' },
+                    salary: { type: 'integer' },
+                    location: { type: 'integer' },
+                    education: { type: 'integer' },
+                  },
+                  required: [
+                    'technicalSkills',
+                    'experience',
+                    'jobTitleRelevance',
+                    'salary',
+                    'location',
+                    'education',
+                  ],
+                },
+                fitAnalysis: {
+                  type: 'object',
+                  properties: {
+                    strengths: { type: 'array', items: { type: 'string' } },
+                    gaps: { type: 'array', items: { type: 'string' } },
+                    interviewRisks: { type: 'array', items: { type: 'string' } },
+                    missingInfoWarnings: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['strengths', 'gaps', 'interviewRisks', 'missingInfoWarnings'],
+                },
+              },
+              required: ['extractedRequirements', 'eligibility', 'scores', 'fitAnalysis'],
+            },
+          },
+          store: false,
+        }),
+        45000
+      ),
+      withTimeout(
+        geminiClient.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          system_instruction: draftInstruction,
+          input,
+          generation_config: { thinking_level: 'minimal' },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                tailoredResume: {
+                  type: 'object',
+                  properties: {
+                    headline: { type: 'string' },
+                    summary: { type: 'string' },
+                    highlightedBullets: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['headline', 'summary', 'highlightedBullets'],
+                },
+                coverLetter: { type: 'string' },
+                screeningAnswers: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      question: { type: 'string' },
+                      answer: { type: 'string' },
+                      evidence: { type: 'string' },
+                      confidence: {
+                        type: 'string',
+                        enum: ['high', 'medium', 'needs_input'],
+                      },
+                      warning: { type: 'string' },
+                    },
+                    required: ['question', 'answer', 'evidence', 'confidence', 'warning'],
+                  },
+                },
+              },
+              required: ['tailoredResume', 'coverLetter', 'screeningAnswers'],
+            },
+          },
+          store: false,
+        }),
+        45000
+      ),
+    ]);
+
+    const evalPart = safeParseJson<{
+      extractedRequirements?: Record<string, unknown>;
+      scores?: {
+        technicalSkills?: number;
+        experience?: number;
+        jobTitleRelevance?: number;
+        salary?: number;
+        location?: number;
+        education?: number;
+      };
+      eligibility?: { eligible?: boolean; verdict?: string; reasons?: string[] };
+      fitAnalysis?: Record<string, unknown>;
+    }>(extractInteractionText(evalInteraction));
+
+    const draftPart = safeParseJson<{
+      tailoredResume?: Record<string, unknown>;
+      coverLetter?: string;
+      screeningAnswers?: unknown[];
+    }>(extractInteractionText(draftInteraction));
+
+    const analysis = {
+      ...evalPart,
+      ...draftPart,
+    };
+
+    // Enforce exact category caps & deterministic total/priority server-side
+    const sc = analysis.scores || {};
+    const technicalSkills = Math.min(30, Math.max(0, Math.round(Number(sc.technicalSkills) || 0)));
+    const experience = Math.min(20, Math.max(0, Math.round(Number(sc.experience) || 0)));
+    const jobTitleRelevance = Math.min(15, Math.max(0, Math.round(Number(sc.jobTitleRelevance) || 0)));
+    const salary = Math.min(15, Math.max(0, Math.round(Number(sc.salary) || 0)));
+    const location = Math.min(10, Math.max(0, Math.round(Number(sc.location) || 0)));
+    const education = Math.min(10, Math.max(0, Math.round(Number(sc.education) || 0)));
+    const total = technicalSkills + experience + jobTitleRelevance + salary + location + education;
+    const priority =
+      total >= 90
+        ? 'Priority 1'
+        : total >= 80
+        ? 'Priority 2'
+        : total >= 70
+        ? 'Priority 3'
+        : 'Not recommended';
+
+    const normalizedAnalysis = {
+      ...analysis,
+      scores: { technicalSkills, experience, jobTitleRelevance, salary, location, education, total, priority },
+    };
+
+    const isEligible = Boolean(analysis.eligibility?.eligible);
+    pushAudit(
+      'Job Analyzer',
+      `Deep AI analysis · ${job.company}`,
+      `Parsed requirements & responsibilities for "${job.role}" using Gemini.`
+    );
+    pushAudit(
+      'Eligibility Agent',
+      isEligible ? 'Eligible (AI verified)' : 'Blocked (AI verified)',
+      analysis.eligibility?.verdict || (isEligible ? 'Meets mandatory criteria.' : 'Mandatory gap found.'),
+      isEligible ? 'ok' : 'blocked'
+    );
+    pushAudit(
+      'Matching Agent',
+      `Scored ${total}/100 (${priority})`,
+      `Skills ${technicalSkills}/30 · Exp ${experience}/20 · Title ${jobTitleRelevance}/15 · Salary ${salary}/15 · Loc ${location}/10 · Edu ${education}/10.`
+    );
+    pushAudit(
+      'Application Agent',
+      `Drafted tailored package`,
+      `Prepared resume highlights, cover letter, and ${Array.isArray(analysis.screeningAnswers) ? analysis.screeningAnswers.length : 0} grounded screening answers. Held for explicit approval.`
+    );
+    saveOrchestratorState();
+
+    res.json({
+      ok: true,
+      model: 'gemini-3.5-flash-lite',
+      analyzedAt: new Date().toISOString(),
+      analysis: normalizedAnalysis,
+    });
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    res.status(classified.status).json({ error: classified.message });
+  }
+});
+
+const answerBatchSchema = z.object({
+  questions: z.array(z.string().min(2).max(500)).min(1).max(12),
+  profile: agentProfilePayloadSchema,
+  job: z
+    .object({
+      company: z.string().max(160).optional().default(''),
+      role: z.string().max(200).optional().default(''),
+      jobDescription: z.string().max(8000).optional().default(''),
+    })
+    .optional(),
+  qaBank: z.array(agentQaItemSchema).max(60).optional().default([]),
+});
+
+app.post('/api/agent/answer-batch', async (req, res) => {
+  const parsed = answerBatchSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter 1 to 12 valid application questions.' });
+    return;
+  }
+  if (!geminiClient) {
+    res.status(503).json({ error: 'Gemini AI is not configured on the server. Check GEMINI_API_KEY in Settings > Secrets.' });
+    return;
+  }
+
+  const { questions, profile, job, qaBank } = parsed.data;
+  const systemInstruction = [
+    'You are JobPilot AI Screening Question Solver. Answer every real job application question accurately and honestly using ONLY the verified candidate profile, resume, and saved Q&A bank.',
+    'Strict truthfulness rules:',
+    '- NEVER invent years of experience, employers, tools, degrees, certifications, CTC numbers, or notice periods not present in the verified profile/resume/Q&A bank.',
+    '- For numeric "years of experience" questions, put the exact whole integer (e.g. "3" or "0" if not listed) in shortAnswer.',
+    '- For Yes/No, dropdown, or choice questions, put the crisp exact option value (e.g. "Yes", "No", "30 days") in shortAnswer and a concise natural sentence in answer.',
+    '- For open-ended questions ("Why should we hire you?", "Describe a challenging UI bug"), write a grounded, specific 2-3 sentence answer citing real work from the resume.',
+    '- Always cite the exact resume/profile/Q&A fact in "evidence".',
+    '- If the required fact is NOT in the profile/resume/Q&A bank, set confidence="needs_input", explain what is missing in "warning", and keep answer as a clear placeholder warning rather than fabricating a claim.',
+    '- Return answers in the exact same order as the input questions array.',
+  ].join('\n');
+
+  const input = JSON.stringify({
+    questions,
+    candidateVerifiedProfile: {
+      ...profile,
+      resumeText: profile.resumeText.slice(0, 7500),
+    },
+    targetJob: job || null,
+    savedQABank: qaBank.slice(0, 30),
+  });
+
+  try {
+    const interaction = await Promise.race([
+      geminiClient.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        system_instruction: systemInstruction,
+        input,
+        generation_config: { thinking_level: 'minimal' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                question: { type: 'string' },
+                shortAnswer: { type: 'string' },
+                answer: { type: 'string' },
+                evidence: { type: 'string' },
+                confidence: {
+                  type: 'string',
+                  enum: ['high', 'medium', 'needs_input'],
+                },
+                warning: { type: 'string' },
+              },
+              required: ['question', 'shortAnswer', 'answer', 'evidence', 'confidence', 'warning'],
+            },
+          },
+        },
+        store: false,
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 45000)),
+    ]);
+
+    const rawJson = extractInteractionText(interaction);
+    const answers = safeParseJson<Array<{
+      question: string;
+      shortAnswer: string;
+      answer: string;
+      evidence: string;
+      confidence: 'high' | 'medium' | 'needs_input';
+      warning: string;
+    }>>(rawJson);
+
+    pushAudit(
+      'Application Agent',
+      `Answered ${answers.length} screening question(s)`,
+      `Used Gemini grounded strictly in verified profile${job?.company ? ` for ${job.company}` : ''}. ${answers.filter((a) => a.confidence === 'needs_input').length} flagged for manual input.`
+    );
+    saveOrchestratorState();
+
+    res.json({
+      ok: true,
+      model: 'gemini-3.5-flash-lite',
+      answers,
+    });
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    res.status(classified.status).json({ error: classified.message });
+  }
 });
 
 function startIstScheduler(): void {

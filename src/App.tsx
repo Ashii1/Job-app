@@ -358,6 +358,7 @@ function WorkspaceApp() {
                 <IntelligenceHubView
                   userId={user.uid}
                   profile={profile}
+                  qaBank={qaBank}
                   applications={applications}
                   onRefresh={refreshData}
                   onOpenProfile={() => setView('profile')}
